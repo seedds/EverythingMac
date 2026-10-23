@@ -1,5 +1,6 @@
 //! Throwaway C bridge for the native UI experiment. See include/everything_mac_native.h.
 mod live;
+mod logging;
 mod metadata;
 mod sort;
 
@@ -838,13 +839,26 @@ mod tests {
         let scanned = read_cache_from_file(&index).unwrap();
         assert_eq!(scanned.event_history, Some(history));
         let ahead = current_event_id() + (1 << 40);
-        // Saved history and last event, and whether the index must be rebuilt.
-        for (saved, last_event_id, rebuilt) in [
-            (Some(history), scanned.last_event_id, false),
-            (None, scanned.last_event_id, false),
-            (Some(history ^ 1), scanned.last_event_id, true),
-            (None, ahead, true),
+        // Saved history and last event, whether the index must be rebuilt, and the
+        // reason logged for it.
+        for (saved, last_event_id, rebuilt, reason) in [
+            (Some(history), scanned.last_event_id, false, String::new()),
+            (None, scanned.last_event_id, false, String::new()),
+            (
+                Some(history ^ 1),
+                scanned.last_event_id,
+                true,
+                "the volume's event history was replaced".to_string(),
+            ),
+            (
+                None,
+                ahead,
+                true,
+                format!("the index's last event {ahead} is newer than this Mac's"),
+            ),
         ] {
+            let reason = format!("Full rescan needed: {reason}");
+            let logged = logging::tests::logged(&reason).len();
             let mut storage = read_cache_from_file(&index).unwrap();
             storage.event_history = saved;
             storage.last_event_id = last_event_id;
@@ -865,6 +879,10 @@ mod tests {
                 );
                 let polled = reply(live::cn_poll(engine, 0, false));
                 assert_eq!(polled["needs_rescan"], rebuilt, "{case}");
+                if rebuilt {
+                    let now = logging::tests::logged(&reason).len();
+                    assert_eq!(now, logged + 1, "{case}");
+                }
                 let state = (*engine).0.lock().unwrap();
                 assert_eq!(state.watcher.is_none(), rebuilt, "{case}");
                 // An index saved before histories were recorded keeps the current one.

@@ -284,6 +284,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     guard launched, let window = window, !started else { return }
     started = true
     let args = CommandLine.arguments
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    Log.app.notice(
+      "EverythingMac \(version ?? "(unbundled)", privacy: .public) started; \(args.dropFirst().joined(separator: " "), privacy: .public)"
+    )
+    model.startUsageLog()
     let isolated = model.snapshotOnly
     let prefs = model.prefs
     var migrationError: Error?
@@ -373,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if FileManager.default.fileExists(atPath: model.snapshot) || isolated {
       model.load()
     } else {
-      model.scan()
+      model.scan(reason: "there is no saved index")
     }
   }
   @objc func showSearchHelp() {
@@ -507,6 +512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       Probe.run()
       return
     }
+    Log.forwardEngineMessages()
     EverythingMacApp.main()
   }
 }
@@ -524,6 +530,7 @@ struct EverythingMacApp: App {
     Binding(get: { model.live }, set: { enabled in
       model.live = enabled
       model.liveUpdatesPausedByUser = !enabled
+      Log.app.notice("Live updates turned \(enabled ? "on" : "off", privacy: .public)")
       model.setLive()
     })
   }

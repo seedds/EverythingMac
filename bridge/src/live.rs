@@ -11,6 +11,7 @@ use std::{
     sync::{LazyLock, atomic::Ordering, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tracing::{info, warn};
 
 // A filesystem syscall can wait on a disconnected volume or an OS permission
 // prompt. Keep at most one scan worker alive, and let cancellation release the
@@ -95,10 +96,16 @@ fn watch(state: &mut State) {
     // An event newer than any on this Mac also means a different history.
     let history = event_history_id(&state.event_root);
     let saved = state.cache.event_history();
-    if (history.is_some() && saved.is_some() && history != saved)
-        || state.cache.last_event_id() > current_event_id()
-    {
-        stop_for_rescan(state);
+    if history.is_some() && saved.is_some() && history != saved {
+        stop_for_rescan(state, "the volume's event history was replaced");
+        return;
+    }
+    let (last, current) = (state.cache.last_event_id(), current_event_id());
+    if last > current {
+        stop_for_rescan(
+            state,
+            &format!("the index's last event {last} is newer than this Mac's {current}"),
+        );
         return;
     }
     if history.is_some() && saved.is_none() {
@@ -106,6 +113,11 @@ fn watch(state: &mut State) {
         state.cache.set_event_history(history);
         state.dirty = true;
     }
+    info!(
+        "Watching {:?} from event {last}, including {:?}",
+        state.root,
+        state.cache.include_paths()
+    );
     state.watcher = Some(
         EventWatcher::spawn(
             state.root.to_string_lossy().into_owned(),
@@ -129,6 +141,9 @@ const POLL_TIME: Duration = Duration::from_millis(10);
 /// changes are applied, and its folders are walked again once it returns.
 const WALK_STALL: Duration = Duration::from_secs(10);
 
+/// Walks of changed folders that take at least this long are logged.
+const SLOW_WALK: Duration = Duration::from_secs(1);
+
 fn walk_stall() -> Duration {
     #[cfg(test)]
     if let Some(stall) = super::tests::walk_stall() {
@@ -149,6 +164,7 @@ pub(super) struct PendingWalk {
     last_active: Instant,
     /// The paths the walk reads, to walk again if it is set aside.
     paths: Vec<PathBuf>,
+    started: Instant,
 }
 
 impl PendingWalk {
@@ -217,6 +233,7 @@ pub(super) fn start_walk(scan: EventScan) -> PendingWalk {
         active,
         last_active: Instant::now(),
         paths,
+        started: Instant::now(),
     }
 }
 
@@ -246,9 +263,14 @@ pub(super) fn finish_walk(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => None,
         };
-        state.walk = None;
+        let walk = state.walk.take().expect("matched above");
+        let took = walk.started.elapsed();
+        if took >= SLOW_WALK {
+            info!("Walked {} changed paths in {took:.1?}", walk.paths.len());
+        }
         let Some(scanned) = scanned else {
             // Only a panic ends a walk early; what it covered needs a full rescan.
+            warn!("Full rescan needed: a folder walk panicked");
             state.watcher = None;
             state.needs_rescan = true;
             *changed = true;
@@ -276,6 +298,12 @@ pub(super) fn finish_walk(
 /// folders are walked again once it returns, after the changes applied meanwhile.
 fn set_aside(state: &mut State) {
     let walk = state.walk.take().expect("a walk is pending");
+    warn!(
+        "A folder walk read nothing for {:?}; set aside {} paths, such as {:?}",
+        walk_stall(),
+        walk.paths.len(),
+        walk.paths.first()
+    );
     walk.cancel.store(true, Ordering::Relaxed);
     // Paths the app removed meanwhile are out of the index, and stay out.
     state.removed_during_walk.clear();
@@ -322,7 +350,7 @@ fn remove_paths(state: &mut State, paths: Vec<PathBuf>) -> bool {
         Ok(changed) => changed,
         // Removal events never report dropped ones.
         Err(HandleFSEError::Rescan | HandleFSEError::Dropped) => {
-            stop_for_rescan(state);
+            stop_for_rescan(state, "a path the app removed could not be applied");
             true
         }
     }
@@ -443,7 +471,10 @@ pub unsafe extern "C" fn cn_poll(
                 // engine, instead of failing every call until the app is relaunched.
                 engine.0.clear_poison();
                 let mut state = poisoned.into_inner();
-                stop_for_rescan(&mut state);
+                stop_for_rescan(
+                    &mut state,
+                    "an earlier call panicked with the engine locked",
+                );
                 state
             }
         };
@@ -542,6 +573,7 @@ fn apply_events(state: &mut State, changed: &mut bool, watcher_stopped: &mut boo
             Some(Err(TryRecvError::Disconnected)) => {
                 // Earlier batches may already have changed the index; still
                 // invalidate old row IDs below before reporting the failure.
+                warn!("The FSEvents stream stopped");
                 state.watcher = None;
                 *watcher_stopped = true;
                 break;
@@ -581,7 +613,7 @@ fn apply_events(state: &mut State, changed: &mut bool, watcher_stopped: &mut boo
                 walking = !finish_walk(state, deadline, deadline, changed);
             }
             Err(HandleFSEError::Rescan) => {
-                stop_for_rescan(state);
+                stop_for_rescan(state, "an event requires it (logged just before)");
                 *changed = true;
             }
             Err(HandleFSEError::Dropped) => {
@@ -608,12 +640,21 @@ const MAX_REPLAYS: u32 = 8;
 fn replay_dropped(state: &mut State, changed: &mut bool) {
     let from = state.cache.last_event_id();
     if state.replay_from == Some(from) || state.replays >= MAX_REPLAYS {
-        stop_for_rescan(state);
+        let reason = if state.replay_from == Some(from) {
+            format!("events were dropped again before any after event {from} were applied")
+        } else {
+            format!("events were dropped {MAX_REPLAYS} times before the history replayed")
+        };
+        stop_for_rescan(state, &reason);
         *changed = true;
         return;
     }
     state.replay_from = Some(from);
     state.replays += 1;
+    warn!(
+        "Events were dropped; replaying from event {from} ({} of {MAX_REPLAYS})",
+        state.replays
+    );
     state.watcher = None;
     watch(state);
 }
@@ -624,16 +665,19 @@ fn replay_dropped(state: &mut State, changed: &mut bool) {
 pub(super) fn contain<T>(state: &mut State, change: impl FnOnce(&mut State) -> T) -> Option<T> {
     match catch_unwind(AssertUnwindSafe(|| change(&mut *state))) {
         Ok(value) => Some(value),
-        Err(_) => {
-            stop_for_rescan(state);
+        Err(panic) => {
+            let message = format!("a change to the index panicked: {}", panic_message(&*panic));
+            stop_for_rescan(state, &message);
             None
         }
     }
 }
 
 /// Stops applying changes to an index that needs a full rescan, and reading sizes
-/// and dates for it, since the rescan replaces it.
-fn stop_for_rescan(state: &mut State) {
+/// and dates for it, since the rescan replaces it. The reason is logged, since the
+/// app only learns that a rescan is needed.
+fn stop_for_rescan(state: &mut State, reason: &str) {
+    warn!("Full rescan needed: {reason}");
     state.watcher = None;
     state.walk = None;
     state.stalled.clear();

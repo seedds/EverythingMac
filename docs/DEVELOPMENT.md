@@ -67,6 +67,7 @@ you launch when also using the Homebrew installation; their version and signatur
 | `Sources/EverythingMacNative/ResultsTable.swift` | Virtualized AppKit table, selection, columns, and drag handling. |
 | `Sources/EverythingMacNative/Engine.swift` | C bridge calls, background queue, search generations, and row paging. |
 | `Sources/EverythingMacNative/LiveModel.swift` | Live updates, scans, checkpoint status, and selection restoration. |
+| `Sources/EverythingMacNative/Log.swift` | Unified log messages, engine message forwarding, and periodic CPU and memory usage. |
 | `Sources/EverythingMacNative/FileActions.swift` | Open/reveal/copy, rename, Trash, terminal, and Quick Look. |
 | `Sources/EverythingMacNative/Icons.swift` | Bounded standard file icon loading. |
 | `Sources/EverythingMacNative/Preferences.swift` | Native preferences and empty installation defaults. |
@@ -203,6 +204,17 @@ saved position replays nothing, so a different UUID, or a saved event ID beyond
 `FSEventsGetCurrentEventId`, asks for a rescan instead of starting the stream. Indexes
 from v7 and v8 have no UUID; they take the current one when watching starts and are
 rewritten at the next checkpoint.
+
+The app logs to the unified log under subsystem `com.everything.mac`: category `app`
+for launches, index loads, scans with the reason each started, and CPU and memory usage
+every five minutes (`Log.swift`), and category `engine` for the Rust side's `tracing`
+messages, which `cn_set_log_handler` forwards to a Swift callback (`bridge/src/logging.rs`).
+Engine warnings are written at the error level, as `Logger.warning` does, and information
+as notices, which macOS persists; debug messages, such as per-search timing, are not
+formatted. Every path that asks for a full rescan logs why (`live::stop_for_rescan`), and
+the engine logs the event that required one. Paths are logged as public, since redacted
+paths would explain nothing. To read them:
+`log show --predicate 'subsystem == "com.everything.mac"' --style compact --last 1h`.
 
 Access to the active engine is serialized on a background queue. Generation tags
 reject obsolete search/row responses. Cancellation does not require the engine

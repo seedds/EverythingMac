@@ -305,6 +305,8 @@ struct Sample: Codable {
   var needsIndex = false
   /// The user turned Live Updates off; rescans keep them off until turned on again.
   @ObservationIgnored var liveUpdatesPausedByUser = false
+  /// When usage was last logged; see `logUsage`.
+  @ObservationIgnored var usageMark = Usage()
   @ObservationIgnored var refreshPending = false
   /// Sizes or dates changed since the displayed rows were loaded.
   @ObservationIgnored var visibleRowsStale = false
@@ -427,6 +429,9 @@ struct Sample: Codable {
         self.loadedPatterns = reply.exclusion_patterns ?? []
         self.loadedMS = reply.load_ms ?? 0
         self.indexedCount = reply.total ?? 0
+        Log.app.notice(
+          "Opened index \(path, privacy: .public): \(self.indexedCount) entries in \(Int(self.loadedMS)) ms, memory \(Usage.footprint, privacy: .public); \(self.loadedScope, privacy: .public)"
+        )
         self.processedEventCount = 0
         self.resetEvents()
         self.ready = true
@@ -445,11 +450,16 @@ struct Sample: Codable {
         }
         // The loaded index stays searchable while it is rebuilt for new settings.
         if !self.snapshotOnly && self.scopeDiffersFromPreferences() {
-          self.scan()
+          Log.app.notice(
+            "Saved settings differ from the index: \(self.savedScope, privacy: .public)")
+          self.scan(reason: "saved settings differ from the index")
         } else {
           self.showNotices()
         }
       case .failure(let error):
+        Log.app.error(
+          "Cannot open index \(path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+        )
         if let previous {
           self.snapshot = previous.snapshot
           self.snapshotDate = previous.snapshotDate
@@ -466,7 +476,7 @@ struct Sample: Codable {
         }
         if !self.snapshotOnly {
           // The app's own index only mirrors the disk, so a damaged one is rebuilt.
-          self.scan()
+          self.scan(reason: "the saved index could not be read")
           self.error = "The saved index could not be read (\(error.localizedDescription)); rebuilding it."
           return
         }
@@ -694,6 +704,10 @@ struct Sample: Codable {
       catch { DispatchQueue.main.async { library.error = error.localizedDescription } }
     }
     engine.close(save: !snapshotOnly && ready && !scanning) { [weak self] error in
+      if let error {
+        Log.app.error(
+          "Cannot save the index on closing: \(error.localizedDescription, privacy: .public)")
+      }
       guard let self = self else { return }
       self.closeFinished = true
       let completions = self.closeCompletions

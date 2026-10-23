@@ -274,3 +274,21 @@ the conflict. Record an alternative in Settings → General. A failed replacemen
 Releases are ad-hoc signed rather than signed with a stable Developer ID or notarized.
 Replacing the app can require renewed macOS permission approval. Launch the installed
 copy from `/Applications`; a locally built copy can have a different version and signature.
+
+### Logs
+
+EverythingMac writes what it does to the macOS log, so you can see afterwards
+why it was busy: each launch, each index it opens, each scan with the reason it
+started (no saved index, changed settings, the Rescan command, or a change the
+live index could not apply) and how much CPU time and memory it took, why the
+index needed a full rescan, and every five minutes the CPU time and memory the app
+used and whether it was scanning, updating changed folders, or reading sizes and dates.
+To read the last day's messages in Terminal:
+
+```sh
+log show --predicate 'subsystem == "com.everything.mac"' --style compact --last 1d
+```
+
+Use `log stream` with the same predicate to watch them live, or search for
+`com.everything.mac` in Console. Messages include the paths of folders being scanned
+or changed. macOS keeps them with the rest of its log and removes them over time.

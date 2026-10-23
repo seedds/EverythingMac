@@ -92,7 +92,7 @@ final class RescanCheck {
       stage = 2
       deadline = now + 900
       scanStarted = now
-      model.scan(useCurrentConfig: true)
+      model.scan(useCurrentConfig: true, reason: "the rescan check")
       search()
     } else if stage == 2 {
       guard model.scanning else {

@@ -24,7 +24,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use typed_num::Num;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick};
 
@@ -577,7 +577,7 @@ impl SearchCache {
         let optimized = optimize_query(unquoted);
         let search_time = Instant::now();
         let result = self.evaluate_expr(&optimized.expr, base, options, cancellation_token);
-        info!("Search time: {:?}", search_time.elapsed());
+        debug!("Search time: {:?}", search_time.elapsed());
         result.map(|nodes| SearchOutcome { nodes, highlights })
     }
 
@@ -1256,7 +1256,7 @@ impl SearchCache {
                 dropped = true;
                 false
             } else {
-                info!("Event rescan: {:?}", event);
+                warn!("Event rescan: {:?}", event);
                 true
             }
         }) {
@@ -1285,7 +1285,7 @@ impl SearchCache {
             })
             .collect();
         if root_not_updated {
-            info!("Root attribute event not applied in place");
+            warn!("Root attribute event not applied in place");
             self.rescan_count = self.rescan_count.saturating_add(1);
             return Err(HandleFSEError::Rescan);
         }
@@ -1409,7 +1409,7 @@ pub(crate) enum ScanOutcome {
 impl ScanConfig {
     /// Returns `None` if cancelled.
     fn scan(&self, requested: PathBuf, cancel: &(impl Fn() -> bool + Sync)) -> Option<ScannedPath> {
-        info!("Scanning path: {requested:?}");
+        debug!("Scanning path: {requested:?}");
         // A path that is gone, or below a folder that cannot be entered, is left out
         // of the index, as a full scan could not list it either.
         if requested.symlink_metadata().is_err() {

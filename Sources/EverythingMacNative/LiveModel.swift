@@ -165,6 +165,8 @@ extension Model {
             self?.saving = false
             switch result {
             case .failure(let e):
+              Log.app.error(
+                "Cannot save the index: \(e.localizedDescription, privacy: .public)")
               self?.error = "Cannot save native index: \(e.localizedDescription)"
             case .success: self?.refreshCheckpointInformation()
             }
@@ -242,14 +244,15 @@ extension Model {
   /// failed or was cancelled; the user then chooses when to rescan.
   func rescanAutomatically() {
     guard !automaticRescanPaused else { return }
-    scan(useCurrentConfig: true)
+    scan(useCurrentConfig: true, reason: "the index needs a full rescan")
   }
   /// The Rescan command. It also applies folders saved in Settings that no scan has
   /// applied yet, such as after Apply & Rebuild was cancelled, as the next launch would.
   func rescan() {
-    scan(useCurrentConfig: !scopeDiffersFromPreferences())
+    scan(useCurrentConfig: !scopeDiffersFromPreferences(), reason: "Rescan was chosen")
   }
-  func scan(useCurrentConfig: Bool = false) {
+  /// The reason is logged with the scan, since a scan is the app's largest cost.
+  func scan(useCurrentConfig: Bool = false, reason: String) {
     guard !scanning, !snapshotOnly, !closed else { return }
     let epoch = indexEpoch
     let previousIndexStatus = indexStatus
@@ -265,6 +268,10 @@ extension Model {
     let ignores = useCurrentConfig ? loadedIgnores : Preferences.paths(prefs.ignores)
     let includes = useCurrentConfig ? loadedIncludes : Preferences.paths(prefs.includes)
     let patterns = useCurrentConfig ? loadedPatterns : prefs.patternLines
+    Log.app.notice(
+      "Scan started (\(reason, privacy: .public)): root \(scanRoot, privacy: .public), includes \(includes, privacy: .public), ignores \(ignores, privacy: .public), \(patterns.count) exclusion patterns"
+    )
+    let started = Usage()
     engine.scan(root: scanRoot, ignores: ignores, includes: includes, patterns: patterns, progress: { [weak self] count in
       guard let self = self, !self.closed, self.indexEpoch == epoch, self.scanning else { return }
       self.indexedCount = count
@@ -275,6 +282,7 @@ extension Model {
       switch result {
       case .success(let reply):
         guard reply.status == "ok" else {
+          Log.app.notice("Scan cancelled; \(Usage().since(started), privacy: .public)")
           self.indexStatus = previousIndexStatus
           self.indexedCount = previousCount
           self.processedEventCount = previousEvents
@@ -291,6 +299,9 @@ extension Model {
           self.showNotices()
           return
         }
+        Log.app.notice(
+          "Scan finished: \(reply.total ?? 0) entries; \(Usage().since(started), privacy: .public), memory \(Usage.footprint, privacy: .public)"
+        )
         self.automaticRescanPaused = false
         self.rescanNeeded = false
         self.needsIndex = false
@@ -322,6 +333,9 @@ extension Model {
         }
         self.showNotices()
       case .failure(let e):
+        Log.app.error(
+          "Scan failed: \(e.localizedDescription, privacy: .public); \(Usage().since(started), privacy: .public)"
+        )
         self.indexStatus = previousIndexStatus
         self.indexedCount = previousCount
         self.processedEventCount = previousEvents
@@ -366,7 +380,7 @@ extension Model {
   func applyPreferences() {
     guard !snapshotOnly else { return }
     if scopeDiffersFromPreferences() {
-      scan()
+      scan(reason: "the scanned folders changed in Settings")
     } else {
       submit(background: true)
     }

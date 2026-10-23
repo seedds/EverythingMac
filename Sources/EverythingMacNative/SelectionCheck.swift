@@ -48,7 +48,7 @@ final class SelectionCheck {
       model.query = ".txt"
       model.sortKey = "filename"
       selectedPath = model.prefs.root + "/middle.txt"
-      model.scan()
+      model.scan(reason: "the selection check")
       timer = Timer(timeInterval: 0.001, repeats: true) { [weak self] _ in self?.tick() }
       RunLoop.main.add(timer!, forMode: .common)
     } catch { finish(error.localizedDescription) }

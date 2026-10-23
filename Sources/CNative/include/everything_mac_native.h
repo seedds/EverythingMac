@@ -10,6 +10,10 @@
 typedef struct Engine CNEngine;
 typedef struct Request CNRequest;
 typedef struct { uint8_t *data; size_t len; } CNBuffer;
+// Engine messages for the app's log, with their level: 0 error, 1 warning, 2 info.
+// The handler is called on any thread. Only the first call installs a handler.
+typedef void (*CNLogHandler)(uint8_t level, const char *message);
+void cn_set_log_handler(CNLogHandler handler);
 CNBuffer cn_engine_open(const char *path, CNEngine **out);
 void cn_engine_close(CNEngine *engine);
 CNRequest *cn_request_new(void);

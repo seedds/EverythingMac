@@ -91,7 +91,7 @@ final class LiveCheck {
         }
         step = 30
       }
-      model.scan()
+      model.scan(reason: "the live check")
       timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
         self?.tick()
       }
@@ -272,7 +272,7 @@ final class LiveCheck {
         next("Files counter updates during \(step == 30 ? "initial scan" : "rescan")")
         scanCounts.removeAll()
         if step == 31 {
-          model.scan(useCurrentConfig: true)
+          model.scan(useCurrentConfig: true, reason: "the live check")
         } else {
           countBeforeEvent = model.indexedCount
           try Data().write(to: root.appendingPathComponent("after-scan.txt"))
@@ -446,7 +446,7 @@ final class LiveCheck {
         model.live = false
         model.liveUpdatesPausedByUser = true
         model.setLive()
-        model.scan(useCurrentConfig: true)
+        model.scan(useCurrentConfig: true, reason: "the live check")
         step = 47
         since = ProcessInfo.processInfo.systemUptime
       case 47:
@@ -539,7 +539,7 @@ final class LiveCheck {
           try Data("preview".utf8).write(to: root.appendingPathComponent("preview-item-\(i).txt"))
         }
         model.query = "preview-item"
-        model.scan()
+        model.scan(reason: "the live check")
       case 16:
         guard model.total == 1200 else { return }
         model.selectionChanged(IndexSet(integersIn: 0..<1200))

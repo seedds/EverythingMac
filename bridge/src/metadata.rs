@@ -7,13 +7,16 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{Arc, LazyLock, Mutex, PoisonError, Weak},
+    time::Instant,
 };
+use tracing::info;
 
 #[derive(Default)]
 pub(super) struct Indexing {
     started: bool,
     pending: VecDeque<SlabIndex>,
     workers: usize,
+    began: Option<Instant>,
     pub changed: bool,
 }
 
@@ -58,6 +61,11 @@ pub(super) fn start(engine: &Arc<Mutex<State>>) {
     if state.metadata.pending.is_empty() {
         return;
     }
+    info!(
+        "Indexing sizes and dates of {} items",
+        state.metadata.pending.len()
+    );
+    state.metadata.began = Some(Instant::now());
     state.metadata.workers = *WORKERS;
     drop(state);
     for _ in 0..*WORKERS {
@@ -139,7 +147,14 @@ impl Drop for Worker {
             let mut state = engine.lock().unwrap_or_else(PoisonError::into_inner);
             state.metadata.workers -= 1;
             if state.metadata.workers == 0 {
+                let left = state.metadata.pending.len();
                 state.metadata.pending = VecDeque::new();
+                if let Some(began) = state.metadata.began.take() {
+                    info!(
+                        "Size and date indexing ended after {:.1?}, {left} items left",
+                        began.elapsed()
+                    );
+                }
             }
         }
     }
