@@ -744,6 +744,25 @@ Widths restores the defaults. The feature check queues mouse events for the head
 own resize tracking while the window is wider than the columns, then resizes the window
 and resets the widths; the drag check failed against the old style.
 
+## Logging — 0.1.85
+
+A report of sustained CPU use (about 85% of a core for most of an hour, with a 6.4 GB
+footprint) could not be explained after the fact: the app logged nothing, and the
+engine's `tracing` messages, including the event behind each full rescan, had no
+subscriber. The installed app was found in a full scan of an included external volume
+of about 40 million items, half an hour after launch, but nothing recorded what had
+started it. The app now writes to the unified log under subsystem `com.everything.mac`.
+The bridge's `cn_set_log_handler` installs a `tracing` subscriber that forwards engine
+messages at `INFO` and above to a Swift callback; warnings are written at the error
+level, as `Logger.warning` does, and information as notices, which macOS persists.
+Per-search timing and per-path walk messages became debug messages, which are not
+formatted. `stop_for_rescan` takes a reason, so each path to a full rescan logs why, and
+the engine's event that required one is a warning. Swift logs launches, index loads, each
+scan with the reason it started and the CPU time and memory it used, and every five
+minutes the app's CPU time, memory, and activity. Paths are public, since redacted ones
+explain nothing. A bridge test checks forwarded levels and fields, and the event-history
+test checks that both rescan reasons are logged; it failed with the reason text changed.
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
