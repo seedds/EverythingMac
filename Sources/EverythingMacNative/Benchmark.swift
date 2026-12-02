@@ -54,7 +54,7 @@ final class Benchmark {
         scroll()
         return
       }
-      model.debounce = [0, 100, 300][step / 12]
+      model.prefs.debounce = [0, 100, 300][step / 12]
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
         self?.model.query = step % 2 == 0 ? "everything-mac" : "package.json"
       }
@@ -62,7 +62,7 @@ final class Benchmark {
     model.onDraw = { [weak self] sample in
       guard let self = self else { return }
       if step % 12 >= 2 {
-        self.typingSamples.append(TypingSample(debounceMS: self.model.debounce, sample: sample))
+        self.typingSamples.append(TypingSample(debounceMS: self.model.prefs.debounce, sample: sample))
       }
       step += 1
       next()

@@ -35,6 +35,64 @@ final class FeatureCheck {
     model.submit()
     try await waitFor { !model.searching }
   }
+
+  func checkGeneralPreferences(in directory: URL) throws {
+    let appearance = NSApp.appearance
+    defer { NSApp.appearance = appearance }
+    let url = directory.appendingPathComponent("preferences.json")
+    let prefs = Preferences(fileURL: url)
+    let replacement = ActivationShortcut(key: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey))
+    let conflict = ActivationShortcut(key: UInt32(kVK_ANSI_X), modifiers: UInt32(cmdKey))
+    var handles: [OpaquePointer: ActivationShortcut] = [:]
+    var next = 0
+    let manager = ActivationShortcutManager(
+      register: { shortcut in
+        if shortcut == conflict { throw messageError("Simulated conflict") }
+        next += 1
+        let handle = OpaquePointer(bitPattern: next)!
+        handles[handle] = shortcut
+        return handle
+      }, unregister: { handles[$0] = nil })
+    prefs.applyShortcut = manager.apply
+    try manager.apply(prefs.shortcut)
+    try prefs.update {
+      $0.theme = "dark"
+      $0.debounce = 300
+    }
+    try prefs.setShortcut(replacement)
+    let saved = try Data(contentsOf: url)
+    let reloaded = Preferences(fileURL: url)
+    try check(
+      reloaded.shortcut == replacement && reloaded.debounce == 300 && reloaded.theme == "dark"
+        && NSApp.appearance?.name == .darkAqua && Array(handles.values) == [replacement],
+      "General settings take effect and survive reopening")
+    let registered = handles
+    let conflicted = (try? prefs.setShortcut(conflict)) == nil
+    try check(
+      conflicted && prefs.shortcut == replacement && handles == registered
+        && (try? Data(contentsOf: url)) == saved, "Shortcut conflict preserves the saved registration")
+    let fm = FileManager.default
+    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+    do {
+      defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
+      let changeFailed = (try? prefs.update {
+        $0.debounce = 0
+        $0.theme = "light"
+      }) == nil
+      let replaceFailed = (try? prefs.setShortcut(.standard)) == nil
+      let disableFailed = (try? prefs.setShortcut(nil)) == nil
+      try check(
+        changeFailed && replaceFailed && disableFailed && prefs.debounce == 300 && prefs.theme == "dark"
+          && NSApp.appearance?.name == .darkAqua && prefs.shortcut == replacement
+          && manager.current == replacement && handles == registered && (try? Data(contentsOf: url)) == saved,
+        "A failed write preserves search delay, appearance, shortcut and the original registration")
+    }
+    try prefs.setShortcut(nil)
+    try check(
+      handles.isEmpty && manager.current == nil && Preferences(fileURL: url).shortcut == nil,
+      "Disabling a shortcut saves and releases its registration")
+  }
+
   /// Input methods such as Pinyin compose marked text before a candidate is chosen.
   /// App updates must not reset it, and Escape and the arrow keys belong to the
   /// input method until the text is committed. Drives the field editor through the
@@ -368,26 +426,7 @@ final class FeatureCheck {
       stuck.loadError?.contains("not saved") == true && !stuckSaved
         && (try? Data(contentsOf: unreadableURL)) == broken,
       "Unreadable preferences that cannot be moved are never overwritten")
-    var registrations = 0
-    var released = 0
-    let manager = ActivationShortcutManager(
-      register: { shortcut in
-        if shortcut.key == UInt32(kVK_ANSI_X) { throw messageError("Simulated conflict") }
-        registrations += 1
-        return OpaquePointer(bitPattern: registrations)!
-      }, unregister: { _ in released += 1 })
-    try manager.apply(.standard)
-    do {
-      try manager.apply(ActivationShortcut(key: UInt32(kVK_ANSI_X), modifiers: UInt32(cmdKey)))
-      throw messageError("Conflict accepted")
-    } catch { if error.localizedDescription == "Conflict accepted" { throw error } }
-    try check(
-      manager.current == .standard && released == 0,
-      "Shortcut conflict preserves previous registration")
-    try manager.apply(prefs.shortcut)
-    try manager.apply(nil)
-    try check(
-      registrations == 2 && released == 2, "Shortcut replacement and disable release registrations")
+    try checkGeneralPreferences(in: temp.appendingPathComponent("general"))
     let actual = ActivationShortcutManager()
     try actual.apply(
       ActivationShortcut(key: UInt32(kVK_F19), modifiers: UInt32(controlKey | optionKey | cmdKey)))

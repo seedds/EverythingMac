@@ -22,6 +22,7 @@ struct Reply: Decodable {
   let generation: UInt64?
   let load_ms: Double?
   let search_ms: Double?
+  let search_and_sort_ms: Double?
   let rows: [Row]?
   let root: String?
   let ignores: [String]?
@@ -232,7 +233,6 @@ struct Sample: Codable {
   var query = ""
   var directory = ""
   var sensitive = false { didSet { if sensitive != oldValue { filterEvents() } } }
-  var debounce = 100
   var total = 0
   var indexedCount = 0
   var processedEventCount = 0
@@ -348,7 +348,6 @@ struct Sample: Codable {
     library = SearchLibrary(url: prefs.isolated ? nil : prefs.storageURL.deletingLastPathComponent().appendingPathComponent("search-library.json"))
     sortKey = prefs.sortKey
     sortAscending = prefs.sortAscending
-    debounce = prefs.debounce
     library.willRemoveHistory = { [weak self] state in self?.suppressHistoryRecording(state) }
     // Surface library errors in the main window, including one from loading, which
     // is shown with unreadable preferences after the index loads.
@@ -539,7 +538,7 @@ struct Sample: Codable {
     cn_cancel()
     let work = DispatchWorkItem { [weak self] in self?.submit() }
     debounceWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(debounce), execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(prefs.debounce), execute: work)
   }
 
   func submit(background: Bool = false) {
@@ -622,7 +621,7 @@ struct Sample: Codable {
     }
     highlights = reply.highlights ?? []
     displayedSensitive = sensitive
-    backendMS = reply.search_ms ?? 0
+    backendMS = reply.search_and_sort_ms ?? 0
     total = reply.total ?? 0
     displayedGeneration = ticket
     cancelMetadata()

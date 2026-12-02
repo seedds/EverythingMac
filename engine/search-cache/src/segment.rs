@@ -1,5 +1,6 @@
 use query_segmentation::{Segment, SegmentConcrete};
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -175,6 +176,42 @@ fn concrete_regex_pattern(kind: SegmentKind, value: &str, is_wildcard: bool) -> 
             SegmentKind::Suffix => format!("(?:{base})$"),
             SegmentKind::Exact => format!("^(?:{base})$"),
         }
+    }
+}
+
+pub(crate) fn decomposed_name(name: &str) -> Cow<'_, str> {
+    if matches!(is_nfd_quick(name.chars()), IsNormalized::Yes) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.nfd().collect())
+    }
+}
+
+/// A literal path component. Compile its Unicode case fold once across siblings,
+/// and only when an ASCII comparison cannot decide the match.
+pub(crate) fn literal_name_matcher(name: &str, case_insensitive: bool) -> impl Fn(&str) -> bool {
+    // Decompose before folding so an accented capital such as İ retains its dot.
+    let normalized = decomposed_name(name);
+    let folded = std::cell::OnceCell::new();
+    move |candidate| {
+        if candidate == name {
+            return true;
+        }
+        if name.is_ascii() && candidate.is_ascii() {
+            return case_insensitive && candidate.eq_ignore_ascii_case(name);
+        }
+        let candidate = decomposed_name(candidate);
+        if !case_insensitive {
+            return candidate == normalized;
+        }
+        let regex = folded.get_or_init(|| {
+            let pattern = concrete_regex_pattern(SegmentKind::Exact, &normalized, false);
+            RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        });
+        regex.as_ref().is_some_and(|re| re.is_match(&candidate))
     }
 }
 

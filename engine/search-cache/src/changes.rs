@@ -5,7 +5,8 @@
 //! folder's children are in name order. Searches can then run between steps.
 use crate::{
     NodeIdentity, SearchCache, SlabIndex, SlabNode, SlabNodeMetadataCompact, ThinSlab,
-    cache::{ScanOutcome, ScannedEvents, on_disk_name, same_name_ignoring_case},
+    cache::{ScanOutcome, ScannedEvents, on_disk_name},
+    segment::{decomposed_name, literal_name_matcher},
 };
 use fswalk::{Node, NodeMetadata};
 use hashbrown::{HashMap, HashSet};
@@ -70,8 +71,8 @@ impl Update {
 
 struct Change {
     update: Update,
-    /// The walk found the item under another spelling of the requested name.
-    respelled: bool,
+    /// The event's name when the filesystem resolved it to another spelling.
+    respelled_from: Option<Box<str>>,
 }
 
 impl ScannedEvents {
@@ -80,14 +81,10 @@ impl ScannedEvents {
         let mut folders: Vec<(PathBuf, Vec<Change>)> = Vec::new();
         let mut positions: HashMap<PathBuf, usize> = HashMap::new();
         for scanned in self.paths {
-            let (path, update, respelled) = match scanned.outcome {
-                ScanOutcome::Missing => (scanned.requested, None, false),
-                ScanOutcome::Ignored(path) => (path, None, false),
-                ScanOutcome::Walked {
-                    path,
-                    respelled,
-                    node,
-                } => (path, Some(node), respelled),
+            let (path, update) = match scanned.outcome {
+                ScanOutcome::Missing => (&scanned.requested, None),
+                ScanOutcome::Ignored(ref path) => (path, None),
+                ScanOutcome::Walked { ref path, node } => (path, Some(node)),
             };
             // A change to the root itself always needs a full rescan instead.
             let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
@@ -101,7 +98,15 @@ impl ScannedEvents {
                 folders.push((folder.to_path_buf(), Vec::new()));
                 folders.len() - 1
             });
-            folders[position].1.push(Change { update, respelled });
+            let respelled_from = scanned
+                .requested
+                .file_name()
+                .filter(|&reported| reported != name)
+                .map(|reported| reported.to_string_lossy().into());
+            folders[position].1.push(Change {
+                update,
+                respelled_from,
+            });
         }
         let mut steps: Vec<Step> = folders
             .into_iter()
@@ -237,27 +242,27 @@ impl SearchCache {
             };
             folder
         };
-        // The last change to a name wins. `mv Foo foo` reports both names, which
-        // both resolve to `foo`; only the old one's walk knows it was respelled.
+        // Group aliases under their on-disk target, with the last update first.
+        changes.reverse();
         changes.sort_by(|a, b| a.update.name().cmp(b.update.name()));
-        changes.dedup_by(|later, earlier| {
-            let same = later.update.name() == earlier.update.name();
-            if same {
-                let respelled = later.respelled || earlier.respelled;
-                std::mem::swap(later, earlier);
-                earlier.respelled = respelled;
-            }
-            same
-        });
-        // On case-insensitive volumes, `mv Foo foo` reports both names, and both
-        // resolve to the new spelling: drop indexed spellings that no longer exist.
+        // A volume can resolve names outside the searcher's simple case fold (e.g. ß and SS).
         let mut stale = HashSet::new();
-        for change in changes.iter().filter(|change| change.respelled) {
-            let name = change.update.name();
+        for group in changes.chunk_by(|a, b| a.update.name() == b.update.name()) {
+            let reported: HashSet<_> = group
+                .iter()
+                .filter_map(|change| change.respelled_from.as_deref())
+                .map(decomposed_name)
+                .collect();
+            if reported.is_empty() {
+                continue;
+            }
+            let name = group[0].update.name();
+            let matches = literal_name_matcher(name, true);
             for &child in &self.file_nodes[folder].children {
                 let child_name = self.file_nodes[child].name();
                 if child_name != name
-                    && same_name_ignoring_case(OsStr::new(child_name), OsStr::new(name))
+                    && (matches(child_name)
+                        || reported.contains(decomposed_name(child_name).as_ref()))
                     && on_disk_name(&path.join(child_name)).as_deref()
                         != Some(OsStr::new(child_name))
                 {
@@ -265,6 +270,7 @@ impl SearchCache {
                 }
             }
         }
+        changes.dedup_by(|a, b| a.update.name() == b.update.name());
         let updates = changes.into_iter().map(|change| change.update);
         self.update_children(folder, updates, false, &stale, steps)
     }

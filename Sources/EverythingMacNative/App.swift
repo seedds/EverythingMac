@@ -292,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let prefs = model.prefs
     var migrationError: Error?
     if !isolated {
+      prefs.applyAppearance()
       do {
         try FileManager.default.createDirectory(
           atPath: Preferences.directory, withIntermediateDirectories: true)
@@ -320,16 +321,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     window.makeKeyAndOrderFront(nil)
     NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
-    prefs.applyShortcut = { [weak self] shortcut in
-      guard let self = self, !self.model.snapshotOnly else { return }
-      try self.shortcutManager.apply(shortcut)
-      self.model.shortcutMessage = nil
-    }
     monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self = self else { return event }
       return self.key(event)
     }
-    if !isolated { registerShortcut() }
+    if !isolated {
+      prefs.applyShortcut = { [weak self] shortcut, save in
+        guard let self else { return try save() }
+        try self.shortcutManager.apply(shortcut, saving: save)
+        self.model.shortcutMessage = nil
+      }
+      registerShortcut()
+    }
     if let index = args.firstIndex(of: "--feature-check"), args.indices.contains(index + 1) {
       featureCheck = FeatureCheck(model: model, window: window, delegate: self, output: args[index + 1])
       featureCheck?.start()

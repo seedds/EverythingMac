@@ -97,9 +97,9 @@ allocation, not exclusive space reclaimable from APFS clones or snapshots.
 
 Modified and Created dates (plus logical and allocated sizes from the same metadata read) are indexed in
 the background and saved in the native checkpoint. Missing metadata in current-format
-indexes is filled in automatically without a full rescan. File-change events keep these values current:
-editing a file, or changing a folder's permissions, extended attributes, or Finder tags,
-updates that item in place without repeating the search or disturbing the selection.
+indexes is filled in automatically without a full rescan. Editing a file or changing
+a folder's extended attributes or Finder tags updates that item in place. Changing a
+folder's permissions makes EverythingMac check which files inside it are now visible.
 Hovering over the status shows **Indexing file sizes and dates…** while this work is running;
 unavailable dates remain unknown. Sorting uses indexed values only, so date ordering
 fills in as indexing progresses. While indexing runs, results sorted or filtered by size
@@ -175,9 +175,9 @@ If the index cannot be updated, EverythingMac rescans automatically. When such a
 rescan fails or is cancelled, the status bar shows **Rescan needed** until you choose
 **Rescan**. If the first scan, or the rebuild of an index that could not be read, is
 cancelled or fails, the status bar shows **No index** and **Rescan** builds one.
-Changing the attributes of the monitored root folder itself, such as its date,
-permissions, or a Finder tag, updates it in place; renaming, moving, or deleting it
-rescans. Messages about file actions, such as a partial move to the Trash, stay until
+Changing the date or a Finder tag on the monitored root folder updates it in place.
+Changing its permissions, renaming it, moving it, or deleting it triggers a rescan.
+Messages about file actions, such as a partial move to the Trash, stay until
 you dismiss them or start a search.
 
 The app processes filesystem events and writes checkpoints while idle, at most every

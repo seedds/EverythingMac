@@ -80,12 +80,16 @@ final class ActivationShortcutManager {
     self.register = register
     self.unregister = unregister
   }
-  func apply(_ shortcut: ActivationShortcut?) throws {
-    if shortcut == current { return }
+  func apply(_ shortcut: ActivationShortcut?, saving save: () throws -> Void = {}) throws {
+    if shortcut == current { return try save() }
     if let shortcut = shortcut, !shortcut.isValid {
       throw messageError("Invalid activation shortcut")
     }
     let next = try shortcut.map(register)
+    do { try save() } catch {
+      if let next { unregister(next) }
+      throw error
+    }
     if let reference = reference { unregister(reference) }
     reference = next
     current = shortcut

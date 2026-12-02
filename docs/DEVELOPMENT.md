@@ -136,12 +136,12 @@ as `.pages`. `search_cache::packages` asks once per extension (`UTTypeConformsTo
 `com.apple.package`, the C API, since the engine calls no Objective-C) and keeps the
 answer, so package types an app installs later count after a relaunch.
 
-Live updates distinguish two kinds of change. Events that only change an existing
-item's attributes (file edits; permission, extended-attribute, and Finder-info
-changes on a file or folder) update its metadata in place and keep its ID.
-Attribute changes of the root itself are also applied in place; any other event on the
-root asks for a full rescan, as does an attribute event that cannot be applied, since
-walking the root again would read everything. A path that cannot be read at all, being
+File edits and file permission changes update metadata in place and keep the item's
+ID. So do timestamp, extended-attribute and Finder-info changes on a file or folder,
+including the monitored root. A folder permission or ownership change can reveal or
+hide descendants, so the watcher walks that folder again. At the monitored root this
+requests a full rescan, as do other structural root events and root attributes that
+cannot be read in place. A path that cannot be read at all, being
 gone or under a folder that cannot be entered, counts as missing, as a full scan could
 not list it either. A folder whose own metadata cannot be read, as for some folders
 macOS protects, is still a folder: walks take its type from its folder's listing.

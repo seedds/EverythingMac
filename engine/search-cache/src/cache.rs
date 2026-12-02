@@ -8,6 +8,7 @@ use crate::{
         PersistentStorage, PersistentStorageRef, read_cache_from_file, write_cache_to_file,
     },
     query_preprocessor::{expand_query_home_dirs, strip_query_quotes},
+    segment::literal_name_matcher,
 };
 use anyhow::{Context, Result, anyhow};
 use everything_mac_sdk::{EventFlag, FsEvent, ScanType, current_event_id, event_history_id};
@@ -18,14 +19,12 @@ use fswalk::{
 use hashbrown::HashSet;
 use search_cancel::CancellationToken;
 use std::{
-    ffi::OsStr,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 use tracing::{debug, info, warn};
 use typed_num::Num;
-use unicode_normalization::UnicodeNormalization;
 
 /// A flag that is never set
 static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -590,21 +589,25 @@ impl SearchCache {
         let mut current = self.file_nodes.root();
         for segment in path {
             // Children are in name order, so the exact spelling is found at once.
-            let exact = segment
-                .to_str()
-                .and_then(|segment| self.child_named(current, segment));
-            current = match exact {
+            let segment = segment.to_str()?;
+            current = match self.child_named(current, segment) {
                 Some(child) => child,
-                // Another spelling can match only ignoring case or normalization.
-                None if case_insensitive || !segment.is_ascii() => self.file_nodes[current]
-                    .children
-                    .iter()
-                    .copied()
-                    .find(|&child| {
-                        let name = self.file_nodes[child].name();
-                        path_segment_matches(name, segment, case_insensitive)
-                    })?,
-                None => return None,
+                // Only K, Greek question mark and Greek varia decompose entirely to
+                // ASCII (K, semicolon and grave accent). Other ASCII misses are final.
+                None if !case_insensitive
+                    && segment.is_ascii()
+                    && memchr::memchr3(b'K', b';', b'`', segment.as_bytes()).is_none() =>
+                {
+                    return None;
+                }
+                None => {
+                    let matches = literal_name_matcher(segment, case_insensitive);
+                    self.file_nodes[current]
+                        .children
+                        .iter()
+                        .copied()
+                        .find(|&child| matches(self.file_nodes[child].name()))?
+                }
             };
         }
         Some(current)
@@ -1445,7 +1448,6 @@ pub(crate) enum ScanOutcome {
     /// The walked item, at its path as spelled on disk.
     Walked {
         path: PathBuf,
-        respelled: bool,
         node: Node,
     },
 }
@@ -1466,15 +1468,13 @@ impl ScanConfig {
         // one only by case or Unicode normalization, such as the old side of
         // `mv Foo foo`. Index the stored name, and drop siblings whose spelling no
         // longer exists.
-        let (path, respelled) = match (
+        let path = match (
             requested.parent(),
             requested.file_name(),
             on_disk_name(&requested),
         ) {
-            (Some(parent), Some(name), Some(stored)) if stored != name => {
-                (parent.join(stored), true)
-            }
-            _ => (requested.clone(), false),
+            (Some(parent), Some(name), Some(stored)) if stored != name => parent.join(stored),
+            _ => requested.clone(),
         };
         let none = OtherVolumes::default();
         let volumes = self.volumes.as_ref().unwrap_or(&none);
@@ -1490,11 +1490,7 @@ impl ScanConfig {
             ScanOutcome::Ignored(path)
         } else {
             let node = walk_it_without_root_chain(&walk_data)?;
-            ScanOutcome::Walked {
-                path,
-                respelled,
-                node,
-            }
+            ScanOutcome::Walked { path, node }
         };
         Some(ScannedPath { requested, outcome })
     }
@@ -1541,21 +1537,6 @@ pub(crate) fn on_disk_name(path: &Path) -> Option<std::ffi::OsString> {
     Some(std::ffi::OsString::from_vec(name.to_vec()))
 }
 
-/// Whether two names differ at most by case or Unicode normalization.
-pub(crate) fn same_name_ignoring_case(a: &OsStr, b: &OsStr) -> bool {
-    match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => a
-            .nfc()
-            .flat_map(char::to_lowercase)
-            .eq(b.nfc().flat_map(char::to_lowercase)),
-        _ => a == b,
-    }
-}
-
-/// Classifies events that only change attributes of an existing item, which can
-/// then be updated in place. Creation, removal, renames, clones, hard links and
-/// coalesced subtree changes are scanned instead, as is `ItemModified` on a
-/// folder, which the scan paths treat as covering its descendants.
 /// Events dropped only on their way to this process. The kernel dropping them,
 /// a new event history, or a change to the watched root itself means the history
 /// cannot replay what changed.
@@ -1566,6 +1547,7 @@ fn is_replayable_drop(flag: EventFlag) -> bool {
         )
 }
 
+/// Attribute changes can update one item in place when they cannot affect its descendants.
 fn in_place_kind(flag: EventFlag) -> Option<NodeFileType> {
     const ATTRIBUTES: EventFlag = EventFlag::ItemInodeMetaMod
         .union(EventFlag::ItemFinderInfoMod)
@@ -1588,7 +1570,10 @@ fn in_place_kind(flag: EventFlag) -> Option<NodeFileType> {
     const TYPES: EventFlag = EventFlag::ItemIsFile
         .union(EventFlag::ItemIsDir)
         .union(EventFlag::ItemIsSymlink);
-    if flag.intersects(STRUCTURAL) {
+    // A directory permission change can reveal or hide every descendant.
+    if flag.intersects(STRUCTURAL)
+        || flag.contains(EventFlag::ItemIsDir | EventFlag::ItemChangeOwner)
+    {
         return None;
     }
     let kind = flag & TYPES;
@@ -1601,26 +1586,6 @@ fn in_place_kind(flag: EventFlag) -> Option<NodeFileType> {
         Some(NodeFileType::Dir)
     } else {
         None
-    }
-}
-
-fn path_segment_matches(name: &str, segment: &OsStr, case_insensitive: bool) -> bool {
-    let Some(segment) = segment.to_str() else {
-        return false;
-    };
-    if name == segment {
-        return true;
-    }
-    if name.is_ascii() && segment.is_ascii() {
-        return case_insensitive && segment.eq_ignore_ascii_case(name);
-    }
-    // APFS treats composed and decomposed spellings of a name as the same name.
-    if case_insensitive {
-        name.nfc()
-            .flat_map(char::to_lowercase)
-            .eq(segment.nfc().flat_map(char::to_lowercase))
-    } else {
-        name.nfc().eq(segment.nfc())
     }
 }
 
@@ -1639,19 +1604,19 @@ fn compute_strict_ancestors(file_nodes: &FileNodes) -> Vec<SlabIndex> {
         let Some(children) = file_nodes.get(current).map(|node| &node.children) else {
             return Vec::new();
         };
-        let next = segment
-            .to_str()
-            .and_then(|name| {
-                children
-                    .binary_search_by(|&child| file_nodes[child].name().cmp(name))
-                    .ok()
-                    .map(|pos| children[pos])
-            })
+        let Some(name) = segment.to_str() else {
+            return Vec::new();
+        };
+        let next = children
+            .binary_search_by(|&child| file_nodes[child].name().cmp(name))
+            .ok()
+            .map(|pos| children[pos])
             .or_else(|| {
+                let matches = literal_name_matcher(name, false);
                 children
                     .iter()
                     .copied()
-                    .find(|&child| path_segment_matches(file_nodes[child].name(), segment, false))
+                    .find(|&child| matches(file_nodes[child].name()))
             });
         let Some(next) = next else {
             return Vec::new();
@@ -1842,6 +1807,7 @@ mod tests {
         path::{Component, Path, PathBuf},
     };
     use tempdir::TempDir;
+    use unicode_normalization::UnicodeNormalization;
 
     fn depth(path: &Path) -> usize {
         path.components()
@@ -4327,7 +4293,6 @@ mod tests {
             EventFlag::ItemInodeMetaMod,
             EventFlag::ItemXattrMod,
             EventFlag::ItemFinderInfoMod,
-            EventFlag::ItemChangeOwner,
         ] {
             let handled = cache.handle_fs_events(event(flag | EventFlag::ItemIsDir));
             assert!(matches!(handled, Ok(false)), "{flag:?}");
@@ -4339,6 +4304,7 @@ mod tests {
         assert_eq!(matches_below(&mut cache, root, "kept"), 1);
         // Anything else on the root, or an attribute event it cannot take, rescans.
         for flag in [
+            EventFlag::ItemChangeOwner | EventFlag::ItemIsDir,
             EventFlag::ItemRemoved | EventFlag::ItemIsDir,
             EventFlag::ItemRenamed | EventFlag::ItemIsDir,
             EventFlag::MustScanSubDirs | EventFlag::ItemIsDir,
@@ -5296,10 +5262,16 @@ mod tests {
             Some(NodeFileType::Dir)
         );
         assert_eq!(
-            in_place_kind(F::ItemInodeMetaMod | F::ItemChangeOwner | F::ItemIsDir | F::OwnEvent),
+            in_place_kind(F::ItemInodeMetaMod | F::ItemFinderInfoMod | F::ItemIsDir | F::OwnEvent),
             Some(NodeFileType::Dir)
         );
+        assert_eq!(
+            in_place_kind(F::ItemChangeOwner | F::ItemIsFile),
+            Some(NodeFileType::File)
+        );
         for flag in [
+            F::ItemChangeOwner | F::ItemIsDir,
+            F::ItemInodeMetaMod | F::ItemChangeOwner | F::ItemIsDir | F::OwnEvent,
             F::ItemModified,
             F::ItemIsFile,
             F::ItemModified | F::ItemIsDir,
@@ -5313,6 +5285,30 @@ mod tests {
         ] {
             assert_eq!(in_place_kind(flag), None, "{flag:?}");
         }
+    }
+
+    #[test]
+    fn directory_permission_events_reconcile_descendants() {
+        use EventFlag as F;
+        let temp = TempDir::new("directory_permissions").unwrap();
+        let root = temp.path();
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let mut cache = SearchCache::walk_fs(root);
+        let file = folder.join("visible.txt");
+        fs::write(&file, b"").unwrap();
+        let changed = F::ItemIsDir | F::ItemChangeOwner | F::ItemInodeMetaMod;
+        let perm = event(&mut cache, folder.clone(), changed);
+        let tag = event(
+            &mut cache,
+            folder.clone(),
+            F::ItemIsDir | F::ItemFinderInfoMod,
+        );
+        let scan = cache.plan_fs_events(vec![tag, perm]).unwrap();
+        assert_eq!(scan.paths(), [folder]);
+        assert!(scan.attribute_retries().is_empty());
+        assert!(cache.apply_fs_events(scan.scan(|| false).unwrap()));
+        assert!(cache.node_index_for_path(&file).is_some());
     }
 
     #[test]
@@ -5497,6 +5493,58 @@ mod tests {
         assert_eq!(names, ["Probe", "folder", "report.txt"]);
         assert_eq!(cache.search("file.txt").unwrap().len(), 1);
         assert!(cache.name_index.get("Folder").is_none());
+    }
+
+    #[test]
+    fn unicode_rename_keeps_the_spellings_that_exist_on_disk() {
+        let temp = TempDir::new("unicode_rename").unwrap();
+        let root = temp.path();
+        let renames = [
+            ("Οδηγός", "ΟΔΗΓΌΣ"),
+            ("İ", "i\u{307}"),
+            ("Straße", "STRASSE"),
+        ];
+        for (old, _) in renames {
+            fs::write(root.join(old), b"renamed").unwrap();
+        }
+        if !root.join("ΟΔΗΓΌΣ").exists() {
+            fs::write(root.join("οδηγόσ"), b"case-sensitive sibling").unwrap();
+        }
+        let mut cache = SearchCache::walk_fs(root);
+        let mut paths = Vec::new();
+        for (old, new) in renames {
+            let (old, new) = (root.join(old), root.join(new));
+            fs::rename(&old, &new).unwrap();
+            paths.extend([old, new]);
+        }
+        // A normalization-insensitive volume can also report the new name in NFD.
+        let nfd = root.join("ΟΔΗΓΟ\u{301}Σ");
+        if nfd.exists() {
+            paths.push(nfd);
+        }
+        let events = paths
+            .into_iter()
+            .map(|path| {
+                event(
+                    &mut cache,
+                    path,
+                    EventFlag::ItemRenamed | EventFlag::ItemIsFile,
+                )
+            })
+            .collect();
+        cache.handle_fs_events(events).unwrap();
+        let root_id = cache.node_index_for_path(root).unwrap();
+        let indexed: Vec<_> = cache.file_nodes[root_id]
+            .children
+            .iter()
+            .map(|&i| cache.file_nodes[i].name().to_owned())
+            .collect();
+        let mut disk: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().into_string().unwrap())
+            .collect();
+        disk.sort();
+        assert_eq!(indexed, disk);
     }
 
     #[test]

@@ -260,23 +260,25 @@ fn test_nosubfolders_keeps_only_direct_files() {
     let tmp = TempDir::new("nosubfolders_direct_files").unwrap();
     let projects = tmp.path().join("Projects");
     fs::create_dir(&projects).unwrap();
-    fs::write(projects.join("root.txt"), b"root").unwrap();
+    let direct = projects.join("Projects.txt");
+    fs::write(&direct, b"root").unwrap();
     fs::create_dir(projects.join("Nested")).unwrap();
-    fs::write(projects.join("Nested/deep.txt"), b"deep").unwrap();
+    fs::write(projects.join("Nested/Projects.txt"), b"deep").unwrap();
 
     let mut cache = SearchCache::walk_fs(tmp.path());
-    let results = cache
-        .search(&format!("nosubfolders:{}", projects.display()))
-        .unwrap();
-
-    let paths: Vec<_> = results
-        .iter()
-        .filter_map(|idx| cache.node_path(*idx))
-        .collect();
-    assert_eq!(paths.len(), 1);
-    assert!(paths.iter().any(|path| path.ends_with("root.txt")));
-    assert!(paths.iter().all(|path| !path.ends_with("Nested")));
-    assert!(paths.iter().all(|path| !path.ends_with("deep.txt")));
+    let filter = format!("nosubfolders:\"{}\"", projects.display());
+    let direct_id = cache.node_index_for_path(&direct).unwrap();
+    assert_eq!(cache.search(&filter).unwrap(), [direct_id]);
+    assert_eq!(
+        cache.search(&format!("Projects {filter}")).unwrap(),
+        [direct_id]
+    );
+    assert!(
+        cache
+            .search(&format!("folder: {filter}"))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -768,15 +768,9 @@ impl SearchCache {
         let nodes = base.unwrap_or_else(|| self.file_nodes[target].children.to_vec());
 
         Ok(filter_nodes(nodes, token, |index| {
-            self.keep_node_for_nosubfolders(index, target)
-        }))
-    }
-
-    fn keep_node_for_nosubfolders(&self, index: SlabIndex, root: SlabIndex) -> bool {
-        index == root || {
             let node = &self.file_nodes[index];
-            node.parent() == Some(root) && node.file_type_hint() != NodeFileType::Dir
-        }
+            node.parent() == Some(target) && node.file_type_hint() != NodeFileType::Dir
+        }))
     }
 
     fn evaluate_named_type_filter(

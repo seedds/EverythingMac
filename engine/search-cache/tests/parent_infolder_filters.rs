@@ -458,6 +458,13 @@ fn test_parent_and_infolder_match_unicode_folder_names() {
     // "Café" with a combining accent (decomposed).
     std::fs::create_dir_all(root.join("Cafe\u{301}")).unwrap();
     std::fs::File::create(root.join("Cafe\u{301}/menu.txt")).unwrap();
+    std::fs::create_dir(root.join("Οδηγός[1]*?")).unwrap();
+    std::fs::File::create(root.join("Οδηγός[1]*?/guide.txt")).unwrap();
+    std::fs::create_dir(root.join("Οδηγός1xyz")).unwrap();
+    for folder in ["K", "İ", "ascii;", "`"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::File::create(root.join(folder).join("child")).unwrap();
+    }
 
     let mut cache = SearchCache::walk_fs(root);
     let mut search = |filter: &str, folder: &str, case_insensitive| {
@@ -477,4 +484,16 @@ fn test_parent_and_infolder_match_unicode_folder_names() {
     // The composed spelling finds the decomposed folder, with or without case.
     assert_eq!(search("parent", "Café", false).unwrap(), 1);
     assert_eq!(search("parent", "CAFÉ", true).unwrap(), 1);
+    for filter in ["parent", "infolder", "nosubfolders"] {
+        assert_eq!(search(filter, "ΟΔΗΓΌΣ[1]*?", true).unwrap(), 1);
+        assert_eq!(search(filter, "ΟΔΗΓΟ\u{301}Σ[1]*?", true).unwrap(), 1);
+        assert_eq!(search(filter, "Οδηγός[1]*?", false).unwrap(), 1);
+        assert!(search(filter, "ΟΔΗΓΌΣ[1]*?", false).is_err());
+        assert!(search(filter, "Οδηγός[1]*", true).is_err());
+        assert_eq!(search(filter, "K", false).unwrap(), 1);
+        assert_eq!(search(filter, "`", false).unwrap(), 1);
+        assert_eq!(search(filter, "ascii\u{037e}", false).unwrap(), 1);
+        assert_eq!(search(filter, "i\u{307}", true).unwrap(), 1);
+        assert!(search(filter, "i\u{307}", false).is_err());
+    }
 }

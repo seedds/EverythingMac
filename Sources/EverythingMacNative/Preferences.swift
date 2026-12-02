@@ -20,7 +20,9 @@ import UniformTypeIdentifiers
   var patterns = ""
   var shortcut: ActivationShortcut? = .standard
   var patternLines: [String] { patterns.isEmpty ? [] : patterns.components(separatedBy: "\n") }
-  @ObservationIgnored var applyShortcut: ((ActivationShortcut?) throws -> Void)?
+  @ObservationIgnored var applyShortcut: (ActivationShortcut?, () throws -> Void) throws -> Void = {
+    _, save in try save()
+  }
   var theme = "system"
   var tray = false
   var terminal = ""
@@ -154,15 +156,22 @@ import UniformTypeIdentifiers
   /// Applies a General setting immediately, restoring the previous values if saving fails.
   func update(_ change: (Preferences) -> Void) throws {
     let previous = values
+    let previousTheme = theme
     change(self)
     do { try save() } catch {
       apply(previous)
       throw error
     }
+    if theme != previousTheme { applyAppearance() }
   }
-  func save() throws {
+  func setShortcut(_ value: ActivationShortcut?) throws {
+    try applyShortcut(value) { try update { $0.shortcut = value } }
+  }
+  func applyAppearance() {
     NSApp.appearance =
       theme == "system" ? nil : NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
+  }
+  func save() throws {
     guard !isolated else { return }
     guard writable else {
       throw messageError("Preferences are not saved because the existing file could not be read.")
@@ -249,27 +258,21 @@ struct PreferencesView: View {
   }
 
   /// Saves one General setting, reporting a failure instead of losing it silently.
-  private func update(_ change: (Preferences) -> Void) {
+  private func save(_ change: () throws -> Void) {
     do {
-      try prefs.update(change)
+      try change()
       error = nil
     } catch { self.error = error.localizedDescription }
+  }
+  private func update(_ change: (Preferences) -> Void) {
+    save { try prefs.update(change) }
   }
   private func setting<Value>(_ key: ReferenceWritableKeyPath<Preferences, Value>) -> Binding<Value> {
     Binding(get: { prefs[keyPath: key] }, set: { value in update { $0[keyPath: key] = value } })
   }
   private var shortcut: Binding<ActivationShortcut?> {
     Binding(get: { prefs.shortcut }, set: { value in
-      do {
-        try prefs.applyShortcut?(value)
-        update { $0.shortcut = value }
-      } catch { self.error = error.localizedDescription }
-    })
-  }
-  private var debounce: Binding<Int> {
-    Binding(get: { model.debounce }, set: { value in
-      model.debounce = value
-      update { $0.debounce = value }
+      save { try prefs.setShortcut(value) }
     })
   }
   @ViewBuilder private var errorFooter: some View {
@@ -280,7 +283,7 @@ struct PreferencesView: View {
     Form {
       Section {
         ShortcutRecorder(shortcut: shortcut, recording: $model.recordingShortcut)
-        Picker("Search delay", selection: debounce) {
+        Picker("Search delay", selection: setting(\.debounce)) {
           Text("None").tag(0)
           Text("100 ms").tag(100)
           Text("300 ms").tag(300)

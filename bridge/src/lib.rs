@@ -267,6 +267,7 @@ pub unsafe extern "C" fn cn_search(
                 matches!(sort.direction, sort::SortDirectionPayload::Desc),
             )
         });
+        let started = Instant::now();
         let (nodes, highlights, search_ms) = match sort {
             // No matching pass. As for filtered searches, search_ms excludes sorting.
             Some((column, descending)) if query.is_empty() && directory.is_empty() => (
@@ -275,7 +276,6 @@ pub unsafe extern "C" fn cn_search(
                 0.0,
             ),
             _ => {
-                let started = Instant::now();
                 let outcome = state
                     .cache
                     .search_query_with_options(
@@ -309,9 +309,10 @@ pub unsafe extern "C" fn cn_search(
         };
         state.results = results;
         state.generation = generation;
+        let search_and_sort_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(
             json!({"status":"ok", "generation":generation, "total":state.results.len(),
-            "search_ms":search_ms, "highlights":highlights}),
+            "search_ms":search_ms, "search_and_sort_ms":search_and_sort_ms, "highlights":highlights}),
         )
     })
 }
@@ -756,8 +757,13 @@ mod tests {
                 ));
                 assert_eq!(result["status"], "ok");
                 assert_eq!(result["total"], expected.len());
+                assert!(
+                    result["search_and_sort_ms"].as_f64().unwrap()
+                        >= result["search_ms"].as_f64().unwrap()
+                );
                 if query.is_empty() && directory.is_empty() {
                     assert_eq!(result["search_ms"], 0.0);
+                    assert!(result["search_and_sort_ms"].as_f64().unwrap() > 0.0);
                 }
                 let page = reply(cn_rows(&mut engine, 1, 0, 10));
                 let paths: Vec<_> = page["rows"]

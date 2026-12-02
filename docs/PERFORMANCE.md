@@ -944,7 +944,7 @@ For current search/sort/first-page timings with the Rust bridge:
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release \
-  -p everything-mac-native-prototype --lib --example metadata_inventory --example sort_index_updates
+  -p everything-mac-native-prototype --lib --example metadata_inventory
 swiftc -O -module-cache-path /tmp/everything-mac-sort-module-cache -I Sources/CNative \
   scripts/benchmark-sort.swift -L target/release -leverything_mac_native_prototype \
   -framework CoreServices -framework CoreFoundation -framework Security \
