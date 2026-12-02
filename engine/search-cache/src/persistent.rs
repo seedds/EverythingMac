@@ -303,10 +303,13 @@ pub fn write_cache_to_file(path: &Path, storage: &impl Serialize) -> Result<()> 
 /// Encodes a complete zstd frame, returning buffered flush and frame-finish errors
 /// that dropping the writers would silently discard.
 fn encode_storage<W: Write>(output: W, storage: &impl Serialize) -> Result<W> {
-    let mut encoder = zstd::Encoder::new(output, 6).context("Failed to create zstd encoder")?;
+    // The caller serializes the index. Fast compression and at most two zstd
+    // workers limit the CPU burst during a background checkpoint.
+    let workers = available_parallelism().map_or(0, |cores| cores.get().saturating_sub(1).min(2));
+    let mut encoder = zstd::Encoder::new(output, 1).context("Failed to create zstd encoder")?;
     encoder
-        .multithread(available_parallelism().map(|x| x.get() as u32).unwrap_or(4))
-        .context("Failed to create parallel zstd encoder")?;
+        .multithread(workers as u32)
+        .context("Failed to set zstd worker count")?;
     encoder
         .include_checksum(true)
         .context("Failed to enable cache checksum")?;

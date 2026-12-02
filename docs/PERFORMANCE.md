@@ -16,6 +16,7 @@ An empty query can be faster than a filtered query because it avoids substring m
 
 | Study | What it establishes |
 | --- | --- |
+| [Ten-minute index saves](#ten-minute-index-saves) | On 3.60 million entries, peak CPU over one second fell from 160.6% to 56.2% and the median save took 249 ms instead of 294 ms. |
 | [Offscreen changes in the results table](#offscreen-changes-in-the-results-table) | At one change every 1.31 s, whole-app CPU fell from 8.13% to 2.47% of one core for offscreen removals and from 2.93% to 2.19% for offscreen renames. |
 | [Sorted all-files refresh and table redraws](#sorted-all-files-refresh-and-table-redraws) | Refreshing 3.60 million entries sorted by Modified used 4.18 ms of engine CPU instead of 16.15 ms. At one refresh every 1.31 s, updating the visible table used about 5% of one core. |
 | [Compared with Cardinal 0.1.23](#compared-with-cardinal-0123) | On the same Mac and the same 5.83 million entries, EverythingMac 0.1.81's engine scanned `/` in 13.2 s instead of 16.2 s, opened its saved index in 1.68 s instead of 3.56 s, and answered six searches 2.4–63 times faster; saving took 0.84 s instead of 0.68 s, and memory and index size were about the same. |
@@ -41,6 +42,36 @@ Version 0.1.42 removed the sorting cap. References to a 20,000-result cap below
 apply only to the historical versions. The 0.1.40 and 0.1.41 sorting studies use
 the same snapshot; the 0.1.39 study uses a different one. Do not calculate precise
 cross-snapshot speedup ratios. No Windows Everything baseline was measured.
+
+## Ten-minute index saves
+
+Measured on 2026-12-02 on an Apple M4 Pro with 14 cores, running macOS 27.2.1.
+The baseline (`cc87030`) used zstd level 6 with one compression worker per
+available core. The new writer uses level 1 and up to two compression workers.
+100% CPU is one fully occupied core.
+
+| Same 3,595,927-entry index | Before | After |
+| --- | ---: | ---: |
+| Peak CPU over 100 ms | 748.8% | 254.0% |
+| Peak CPU over one second | 160.6% | 56.2% |
+| Wall time for a durable save | 294 ms | 249 ms |
+| Checkpoint on disk | 70.1 MB | 79.9 MB |
+
+These are medians of nine paired saves, alternating which release build went
+first after one warm-up each. Each engine opened the same index and saved it
+to a separate local file through `cn_checkpoint(engine, false)`. Timing covered
+serialization, compression, syncing, and replacing the checkpoint. An external
+process read CPU time every 5 ms and calculated rolling peaks. The one-second
+peak ranged from 156.9% to 163.8% before and from 52.3% to 58.4% after.
+Both readers reopened the other writer's file. All 222,517,075 decompressed
+bytes matched the original.
+
+The normal ten-minute timer also saved a private copy of the index in each
+release app while its watcher processed newly arriving filesystem events.
+The save took 311 ms before and 267 ms after. Peak whole-app CPU in one-second
+bins aligned to launch fell from 161.1% to 58.8%. The highest five-second
+average fell from 36.5% to 16.3%. The two live runs had different file activity,
+with 13,795 events before and 12,878 after in the first ten minutes.
 
 ## Sorted all-files refresh and table redraws
 
