@@ -16,6 +16,7 @@ An empty query can be faster than a filtered query because it avoids substring m
 
 | Study | What it establishes |
 | --- | --- |
+| [Sorted all-files refresh and table redraws](#sorted-all-files-refresh-and-table-redraws) | Refreshing 3.60 million entries sorted by Modified used 4.18 ms of engine CPU instead of 16.15 ms. At one refresh every 1.31 s, updating the visible table used about 5% of one core. |
 | [Compared with Cardinal 0.1.23](#compared-with-cardinal-0123) | On the same Mac and the same 5.83 million entries, EverythingMac 0.1.81's engine scanned `/` in 13.2 s instead of 16.2 s, opened its saved index in 1.68 s instead of 3.56 s, and answered six searches 2.4–63 times faster; saving took 0.84 s instead of 0.68 s, and memory and index size were about the same. |
 | [Event log, 0.1.78](#event-log-0178) | Keeping the Events tab's list took 0.02–0.6 ms of engine time per 20,000 file events instead of 5.1–5.3 ms; listing its 500 entries while the tab is open takes 0.17 ms instead of 0.13 ms. |
 | [Large changes, 0.1.75](#large-changes-0175) | While large changes were applied, a search waited at most 11–16 ms instead of up to 54–219 ms. 10,000 files created in a folder of 100,000 were indexed in 2.5–4.1 s instead of 15.4 s, during which 0.1.74 kept the engine busy; a rescan of an unchanged 200,000-file folder took 5 ms of engine time instead of 225–236 ms and kept every item's ID. |
@@ -39,6 +40,38 @@ Version 0.1.42 removed the sorting cap. References to a 20,000-result cap below
 apply only to the historical versions. The 0.1.40 and 0.1.41 sorting studies use
 the same snapshot; the 0.1.39 study uses a different one. Do not calculate precise
 cross-snapshot speedup ratios. No Windows Everything baseline was measured.
+
+## Sorted all-files refresh and table redraws
+
+Measured on 2026-12-02 on an Apple M4 Pro with 14 cores and macOS 27.2.1.
+Both release builds opened the same disposable index with 3,596,185 entries.
+The query and folder fields were empty, with Modified sorted newest first.
+
+After each single-file removal, the original engine (`fa698d1`) collected every
+matching ID in filename order, then replaced them with the maintained date order.
+Reading the date order directly took **4.18 ms of process CPU per search**, down
+from **16.15 ms**. These are medians of three runs per build, with 24 timed
+refreshes per run. The runs alternated which build went first. Both builds returned
+the same counts and matching checksums for 128 IDs at the start, middle and end.
+The bridge's `search_ms` measures matching alone and reports zero on the direct
+path. These timings cover the entire `cn_search` call.
+
+The window test measured one index change every 1.31 seconds. Each change removed
+a disposable file from the in-memory index and ran the app's normal background
+search and row-paging code. The 1,200 × 800 window showed 28 rows and five columns.
+A temporary control froze table updates while the window stayed visible and the
+engine and status display continued updating. Both builds used identical Swift
+table code. Four pairs of five-refresh blocks alternated which mode went first.
+
+| Index change | Original app CPU | Fixed app CPU | Fixed app with table frozen | Table update cost in fixed app |
+| --- | ---: | ---: | ---: | ---: |
+| Removing the top file moved all 28 visible rows | 8.58% | 6.99% | 1.90% | 5.09 percentage points, 66.7 ms per refresh |
+| Removing an offscreen file left all 28 visible rows identical | 8.44% | 6.99% | 2.06% | 4.93 percentage points, 64.7 ms per refresh |
+
+Percentages are relative to one CPU core. The difference includes configuring
+cells, AppKit layout and painting inside the app. Even when every visible row
+stayed identical, the table configured all 140 cells on each refresh. The test
+used scripted removals on a snapshot to keep filesystem replay out of the measurement.
 
 ## Compared with Cardinal 0.1.23
 

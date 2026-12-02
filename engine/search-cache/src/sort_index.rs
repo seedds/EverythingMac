@@ -106,6 +106,33 @@ impl SearchCache {
         }
     }
 
+    /// All in-scope IDs in display order. The maintained order already contains
+    /// every live node, including the structural ancestors of a custom root.
+    pub fn search_empty_sorted(
+        &mut self,
+        column: SortColumn,
+        descending: bool,
+        token: CancellationToken,
+    ) -> Option<Vec<SlabIndex>> {
+        token.is_cancelled()?;
+        if self.get_total_files() < 2 {
+            return self.search_empty(token);
+        }
+        self.ensure_sort_index(column);
+        token.is_cancelled()?;
+        let mut nodes = self.sort_indexes.orders[column as usize]
+            .as_ref()
+            .unwrap()
+            .ids
+            .clone();
+        self.exclude_strict_ancestors(&mut nodes);
+        if descending {
+            nodes.reverse();
+        }
+        token.is_cancelled()?;
+        Some(nodes)
+    }
+
     /// Sort unique, live IDs returned by this cache's search. Small result sets use
     /// integer ranks; broad searches filter a preordered ID array with a bitset.
     /// Cancellation leaves the engine's published results untouched.
@@ -454,6 +481,14 @@ mod tests {
     #[test]
     fn empty_and_singleton_sorts_do_not_build_orders() {
         let temp = tempdir::TempDir::new("sort-trivial").unwrap();
+        let mut root_only = SearchCache::walk_fs(temp.path());
+        let token = CancellationToken::noop();
+        assert_eq!(
+            root_only.search_empty_sorted(SortColumn::Mtime, true, token),
+            root_only.search_empty(token)
+        );
+        assert!(built(&root_only).is_empty());
+
         fs::write(temp.path().join("alpha.txt"), "a").unwrap();
         fs::write(temp.path().join("beta.txt"), "bb").unwrap();
         let mut cache = SearchCache::walk_fs(temp.path());
@@ -493,6 +528,11 @@ mod tests {
         // Cancelled trivial sort still reports cancellation.
         let cancelled = CancellationToken::new_search();
         let _ = CancellationToken::new_search();
+        assert!(
+            cache
+                .search_empty_sorted(SortColumn::Mtime, true, cancelled)
+                .is_none()
+        );
         assert!(
             cache
                 .sort_results(&mut empty, SortColumn::Mtime, false, cancelled)

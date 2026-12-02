@@ -199,6 +199,16 @@ mod reference {
                             expected.iter().map(|e| e.slab_index).collect::<Vec<_>>(),
                             "{key:?} {direction:?}, stride {step}"
                         );
+                        if step == 1 {
+                            let all_sorted = cache
+                                .search_empty_sorted(
+                                    key.into(),
+                                    matches!(direction, SortDirectionPayload::Desc),
+                                    search_cancel::CancellationToken::noop(),
+                                )
+                                .unwrap();
+                            assert_eq!(all_sorted, actual, "all files, {key:?} {direction:?}");
+                        }
                     }
                 }
             }

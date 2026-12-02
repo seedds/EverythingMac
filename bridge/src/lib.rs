@@ -261,49 +261,57 @@ pub unsafe extern "C" fn cn_search(
         if token.is_cancelled().is_none() {
             return Ok(json!({"status":"cancelled"}));
         }
-        let started = Instant::now();
-        let outcome = state
-            .cache
-            .search_query_with_options(
-                SearchQuery {
-                    query: (!query.is_empty()).then_some(query),
-                    directory_query: (!directory.is_empty()).then_some(directory),
-                },
-                SearchOptions {
-                    case_insensitive: !case_sensitive,
-                },
-                token,
+        let sort = state.sort.map(|sort| {
+            (
+                sort.key.into(),
+                matches!(sort.direction, sort::SortDirectionPayload::Desc),
             )
-            .map_err(|e| format!("{e:#}"))?;
-        let search_ms = started.elapsed().as_secs_f64() * 1000.0;
+        });
+        let (nodes, highlights, search_ms) = match sort {
+            // No matching pass. As for filtered searches, search_ms excludes sorting.
+            Some((column, descending)) if query.is_empty() && directory.is_empty() => (
+                state.cache.search_empty_sorted(column, descending, token),
+                vec![],
+                0.0,
+            ),
+            _ => {
+                let started = Instant::now();
+                let outcome = state
+                    .cache
+                    .search_query_with_options(
+                        SearchQuery {
+                            query: (!query.is_empty()).then_some(query),
+                            directory_query: (!directory.is_empty()).then_some(directory),
+                        },
+                        SearchOptions {
+                            case_insensitive: !case_sensitive,
+                        },
+                        token,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                let search_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let nodes = outcome.nodes.and_then(|mut ids| {
+                    if let Some((column, descending)) = sort {
+                        state
+                            .cache
+                            .sort_results(&mut ids, column, descending, token)?;
+                    }
+                    Some(ids)
+                });
+                (nodes, outcome.highlights, search_ms)
+            }
+        };
         if state.cache.take_metadata_loaded() {
             state.dirty = true;
         }
-        if token.is_cancelled().is_none() || outcome.nodes.is_none() {
+        let Some(results) = nodes.filter(|_| token.is_cancelled().is_some()) else {
             return Ok(json!({"status":"cancelled"}));
-        }
-        let mut results = outcome.nodes.unwrap();
-        if let Some(sort) = state.sort
-            && state
-                .cache
-                .sort_results(
-                    &mut results,
-                    sort.key.into(),
-                    matches!(sort.direction, sort::SortDirectionPayload::Desc),
-                    token,
-                )
-                .is_none()
-        {
-            return Ok(json!({"status":"cancelled"}));
-        }
-        if token.is_cancelled().is_none() {
-            return Ok(json!({"status":"cancelled"}));
-        }
+        };
         state.results = results;
         state.generation = generation;
         Ok(
             json!({"status":"ok", "generation":generation, "total":state.results.len(),
-            "search_ms":search_ms, "highlights":outcome.highlights}),
+            "search_ms":search_ms, "highlights":highlights}),
         )
     })
 }
@@ -711,6 +719,56 @@ mod tests {
             cn_buffer_free(buffer);
         }
         value
+    }
+
+    #[test]
+    fn sorted_all_files_and_filtered_searches_respect_their_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("gallery");
+        let photo = folder.join("photo.jpg");
+        let other = root.join("other.txt");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&photo, "").unwrap();
+        fs::write(&other, "").unwrap();
+        let state = State::new(SearchCache::walk_fs(&root), root.clone());
+        let mut engine = Engine(Arc::new(Mutex::new(state)));
+        let request = Request(CancellationToken::noop(), Arc::default());
+        unsafe {
+            let descriptor = c"{\"key\":\"fullPath\",\"direction\":\"asc\"}";
+            assert_eq!(
+                reply(live::cn_sort(&mut engine, descriptor.as_ptr()))["status"],
+                "ok"
+            );
+            for (query, directory, expected) in [
+                (c"", c"", vec![&root, &folder, &photo, &other]),
+                (c"photo", c"", vec![&photo]),
+                (c"", c"gallery", vec![&folder]),
+                (c"other", c"gallery", vec![]),
+            ] {
+                let result = reply(cn_search(
+                    &mut engine,
+                    &request,
+                    1,
+                    query.as_ptr(),
+                    directory.as_ptr(),
+                    false,
+                ));
+                assert_eq!(result["status"], "ok");
+                assert_eq!(result["total"], expected.len());
+                if query.is_empty() && directory.is_empty() {
+                    assert_eq!(result["search_ms"], 0.0);
+                }
+                let page = reply(cn_rows(&mut engine, 1, 0, 10));
+                let paths: Vec<_> = page["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| &row["path"])
+                    .collect();
+                assert_eq!(json!(paths), json!(expected));
+            }
+        }
     }
 
     #[test]

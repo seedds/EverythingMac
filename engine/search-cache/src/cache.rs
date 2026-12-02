@@ -241,7 +241,7 @@ impl SearchCache {
         !self.strict_ancestors.is_empty() && self.strict_ancestors.contains(&index)
     }
 
-    fn exclude_strict_ancestors(&self, nodes: &mut Vec<SlabIndex>) {
+    pub(crate) fn exclude_strict_ancestors(&self, nodes: &mut Vec<SlabIndex>) {
         if !self.strict_ancestors.is_empty() {
             nodes.retain(|index| !self.strict_ancestors.contains(index));
         }
