@@ -799,6 +799,15 @@ performance bottlenecks across the Swift lifecycle, C bridge, and Rust search ca
   and duplicate example C ABI blocks, and removed unused SDK event conveniences and private
   engine/Swift helpers.
 
+## CPU use during live indexing — 0.1.87
+
+A sorted all-files query reads the maintained sort order directly. The results
+table compares visible cells before updating them and applies row count changes
+without animation during live refreshes. The checkpoint writer uses zstd level 1
+with up to two compression workers. On an M4 Pro, the ten-minute save’s one-second
+CPU peak fell from 161.1% to 58.8% with 3.6 million entries.
+[Performance measurements](PERFORMANCE.md#ten-minute-index-saves)
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
