@@ -817,6 +817,14 @@ cases, every result matched 0.1.87 in both directions. The largest increase in
 repeat-sort time was 0.93 ms for Path on 3,235 PDFs with no prior sort order.
 [Small filtered sort measurements](PERFORMANCE.md#small-filtered-sorts)
 
+## Refreshing sorted results after deletions — 0.1.89
+
+The engine removes deleted files from each cached sort order in place and
+updates ranks from the first removed position. On an M4 Pro with 3.6 million
+results sorted by Modified, engine CPU per refresh fell 49–86% relative to
+0.1.88 across five offscreen deletion workloads. Each refresh preserved the
+order of the surviving files. [Deletion measurements](PERFORMANCE.md#sort-order-after-deletions)
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
