@@ -183,7 +183,7 @@ fn build_concrete_segment_matcher(
     options: SearchOptions,
 ) -> Result<SegmentMatcher, regex::Error> {
     let kind = segment_kind(segment);
-    let value = segment_value(segment);
+    let value = segment.as_value();
     let is_wildcard = value.contains('*') || value.contains('?');
     let inert = is_normalization_inert(value);
     if options.case_insensitive || is_wildcard {
@@ -236,20 +236,11 @@ fn segment_kind(segment: &SegmentConcrete<'_>) -> SegmentKind {
     }
 }
 
-fn segment_value<'s>(segment: &SegmentConcrete<'s>) -> &'s str {
-    match segment {
-        SegmentConcrete::Substr(value)
-        | SegmentConcrete::Prefix(value)
-        | SegmentConcrete::Suffix(value)
-        | SegmentConcrete::Exact(value) => value,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         SearchOptions, SegmentKind, SegmentMatcher, SegmentMatcherConcrete, build_segment_matchers,
-        segment_kind, segment_value, wildcard_to_regex,
+        segment_kind, wildcard_to_regex,
     };
     use query_segmentation::{Segment, SegmentConcrete};
 
@@ -319,18 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn segment_value_extraction() {
-        let substr = Segment::substr("abc");
-        assert_eq!(segment_value(expect_concrete(&substr)), "abc");
-        let prefix = Segment::prefix("def");
-        assert_eq!(segment_value(expect_concrete(&prefix)), "def");
-        let suffix = Segment::suffix("ghi");
-        assert_eq!(segment_value(expect_concrete(&suffix)), "ghi");
-        let exact = Segment::exact("jkl");
-        assert_eq!(segment_value(expect_concrete(&exact)), "jkl");
-    }
-
-    #[test]
     fn globstar_segment_builds_globstar_matcher() {
         let segments = [Segment::GlobStar, Segment::prefix("foo")];
         let opts = SearchOptions::default();
@@ -370,7 +349,7 @@ mod tests {
         for (m, s) in matchers.iter().zip(segments.iter()) {
             match m {
                 SegmentMatcher::Concrete(SegmentMatcherConcrete::Plain { kind, needle }) => {
-                    assert_eq!(needle, segment_value(expect_concrete(s)));
+                    assert_eq!(needle, expect_concrete(s).as_value());
                     assert_eq!(*kind as u8, segment_kind(expect_concrete(s)) as u8);
                 }
                 _ => panic!("Expected Plain matcher"),

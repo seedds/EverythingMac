@@ -1,13 +1,12 @@
 use crate::{EventFlag, FsEvent};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use libc::dev_t;
 use objc2_core_foundation::{CFArray, CFString, CFTimeInterval};
 use objc2_core_services::{
     ConstFSEventStreamRef, FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags,
-    FSEventStreamEventId, FSEventStreamGetDeviceBeingWatched, FSEventStreamInvalidate,
-    FSEventStreamRef, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart,
-    FSEventStreamStop, kFSEventStreamCreateFlagFileEvents, kFSEventStreamCreateFlagNoDefer,
+    FSEventStreamEventId, FSEventStreamInvalidate, FSEventStreamRef, FSEventStreamRelease,
+    FSEventStreamSetDispatchQueue, FSEventStreamStart, FSEventStreamStop,
+    kFSEventStreamCreateFlagFileEvents, kFSEventStreamCreateFlagNoDefer,
     kFSEventStreamCreateFlagWatchRoot,
 };
 use std::{
@@ -16,7 +15,6 @@ use std::{
     path::PathBuf,
     ptr::NonNull,
     slice,
-    sync::LazyLock,
 };
 
 type EventsCallback = Box<dyn FnMut(Vec<FsEvent>) + Send>;
@@ -125,14 +123,6 @@ impl EventStream {
             queue,
         })
     }
-
-    // Get device id being watched by this event stream.
-    pub fn dev(&self) -> dev_t {
-        if self.stream.is_null() {
-            return 0;
-        }
-        unsafe { FSEventStreamGetDeviceBeingWatched(self.stream.cast_const()) }
-    }
 }
 
 /// FSEventStream with dispatch queue.
@@ -175,17 +165,6 @@ impl DerefMut for EventWatcher {
 }
 
 impl EventWatcher {
-    pub fn noop() -> Self {
-        #[allow(clippy::type_complexity)]
-        static BLACK_HOLE1: LazyLock<(Sender<Vec<FsEvent>>, Receiver<Vec<FsEvent>>)> =
-            LazyLock::new(unbounded);
-        static BLACK_HOLE2: LazyLock<(Sender<()>, Receiver<()>)> = LazyLock::new(|| bounded(1));
-        Self {
-            receiver: BLACK_HOLE1.1.clone(),
-            _cancellation_token: BLACK_HOLE2.0.clone(),
-        }
-    }
-
     /// A watcher that receives what is sent through the returned sender instead of
     /// FSEvents, for tests.
     pub fn manual() -> (Sender<Vec<FsEvent>>, EventWatcher) {
@@ -206,7 +185,7 @@ impl EventWatcher {
         latency: f64,
         ignore_paths: Box<[PathBuf]>,
         include_paths: Box<[PathBuf]>,
-    ) -> (dev_t, EventWatcher) {
+    ) -> EventWatcher {
         let (_cancellation_token, cancellation_token_rx) = bounded::<()>(1);
         let (sender, receiver) = unbounded();
         let stream = EventStream::new(
@@ -220,7 +199,6 @@ impl EventWatcher {
                 }
             }),
         );
-        let dev = stream.dev();
         std::thread::Builder::new()
             .name("everything-mac-sdk-event-watcher".to_string())
             .spawn(move || {
@@ -228,13 +206,10 @@ impl EventWatcher {
                 let _ = cancellation_token_rx.recv();
             })
             .unwrap();
-        (
-            dev,
-            EventWatcher {
-                receiver,
-                _cancellation_token,
-            },
-        )
+        EventWatcher {
+            receiver,
+            _cancellation_token,
+        }
     }
 }
 
@@ -265,42 +240,8 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn noop_event_watcher_recv_timeout_never_disconnects() {
-        let watcher = EventWatcher::noop();
-        let result = watcher.recv_timeout(Duration::from_millis(50));
-        assert!(
-            matches!(result, Err(RecvTimeoutError::Timeout)),
-            "noop watcher should block waiting for events instead of disconnecting"
-        );
-    }
-
-    /// Before the LazyLock fix each `noop()` call created a fresh channel pair
-    /// and immediately dropped its sender, causing `Disconnected` on the very
-    /// first `recv_timeout`. This test locks in the correct shared-channel behaviour:
-    /// multiple concurrent noop watchers must all time out, never disconnect.
-    #[test]
-    fn multiple_noop_watchers_all_timeout_not_disconnected() {
-        let watchers: Vec<_> = (0..4).map(|_| EventWatcher::noop()).collect();
-        for (i, w) in watchers.iter().enumerate() {
-            let result = w.recv_timeout(Duration::from_millis(30));
-            assert!(
-                matches!(result, Err(RecvTimeoutError::Timeout)),
-                "noop watcher #{i} disconnected — shared BLACK_HOLE channel not working"
-            );
-        }
-        // Dropping them should not affect the shared channel used by others.
-        drop(watchers);
-        let late = EventWatcher::noop();
-        let result = late.recv_timeout(Duration::from_millis(30));
-        assert!(
-            matches!(result, Err(RecvTimeoutError::Timeout)),
-            "noop watcher created after previous ones dropped must still timeout"
-        );
-    }
-
-    #[test]
     fn event_watcher_on_non_existent_path() {
-        let (_dev, watcher) = EventWatcher::spawn(
+        let watcher = EventWatcher::spawn(
             "/e mm".to_string(),
             current_event_id(),
             0.05,
@@ -342,7 +283,7 @@ mod tests {
             .expect("tempdir path should be utf8")
             .to_string();
 
-        let (_, initial_watcher) = EventWatcher::spawn(
+        let initial_watcher = EventWatcher::spawn(
             watch_path.clone(),
             current_event_id(),
             0.05,
@@ -354,7 +295,7 @@ mod tests {
         // Give the background thread a moment to observe the drop.
         std::thread::sleep(Duration::from_millis(500));
 
-        let (_, respawned_watcher) = EventWatcher::spawn(
+        let respawned_watcher = EventWatcher::spawn(
             watch_path,
             current_event_id(),
             0.05,

@@ -5,7 +5,6 @@ edition = "2024"
 description = "EverythingMac's SDK for building macOS file search utilities."
 license = "MIT"
 repository = "https://github.com/seedds/EverythingMac"
-homepage = "https://github.com/seedds/EverythingMac"
 documentation = "https://github.com/seedds/EverythingMac/tree/main/engine/everything-mac-sdk"
 publish = false
 
@@ -18,7 +17,6 @@ bitflags = "2.9.0"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
   "CFString",
-  "CFRunLoop",
   "CFArray",
 ] }
 objc2-core-services = { version = "0.3.2", default-features = false, features = [
@@ -33,5 +31,4 @@ crossbeam-channel = "0.5"
 fswalk = { path = "../fswalk" }
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 tempfile = "3"

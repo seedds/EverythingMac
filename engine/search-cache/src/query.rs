@@ -1091,12 +1091,8 @@ impl DateContext {
     }
 }
 
-struct DatePredicate {
-    kind: DatePredicateKind,
-}
-
 #[derive(Clone, Copy)]
-enum DatePredicateKind {
+enum DatePredicate {
     Range {
         start: Option<i64>,
         end: Option<i64>,
@@ -1124,9 +1120,7 @@ impl DatePredicate {
                 {
                     bail!("date range start must not exceed end");
                 }
-                Ok(Self {
-                    kind: DatePredicateKind::Range { start, end },
-                })
+                Ok(Self::Range { start, end })
             }
             ArgumentKind::Comparison(comp) => {
                 let value = parse_date_value(&comp.value, context)?;
@@ -1139,11 +1133,9 @@ impl DatePredicate {
                     ComparisonOp::Gt => DatePredicate::range(Some(value.end + 1), None),
                     ComparisonOp::Gte => DatePredicate::range(Some(value.start), None),
                     ComparisonOp::Eq => DatePredicate::range(Some(value.start), Some(value.end)),
-                    ComparisonOp::Ne => DatePredicate {
-                        kind: DatePredicateKind::NotEqual {
-                            start: value.start,
-                            end: value.end,
-                        },
+                    ComparisonOp::Ne => DatePredicate::NotEqual {
+                        start: value.start,
+                        end: value.end,
                     },
                 };
                 Ok(predicate)
@@ -1157,14 +1149,12 @@ impl DatePredicate {
     }
 
     fn range(start: Option<i64>, end: Option<i64>) -> Self {
-        Self {
-            kind: DatePredicateKind::Range { start, end },
-        }
+        Self::Range { start, end }
     }
 
     fn matches(&self, timestamp: i64) -> bool {
-        match self.kind {
-            DatePredicateKind::Range { start, end } => {
+        match *self {
+            DatePredicate::Range { start, end } => {
                 if let Some(bound) = start
                     && timestamp < bound
                 {
@@ -1177,7 +1167,7 @@ impl DatePredicate {
                 }
                 true
             }
-            DatePredicateKind::NotEqual { start, end } => timestamp < start || timestamp > end,
+            DatePredicate::NotEqual { start, end } => timestamp < start || timestamp > end,
         }
     }
 }
@@ -1351,11 +1341,7 @@ fn parse_absolute_date(raw: &str) -> Option<Date> {
     None
 }
 
-struct SizePredicate {
-    kind: SizePredicateKind,
-}
-
-enum SizePredicateKind {
+enum SizePredicate {
     Comparison { op: ComparisonOp, value: u64 },
     Range { min: Option<u64>, max: Option<u64> },
 }
@@ -1368,9 +1354,7 @@ impl SizePredicate {
                     bail!("size keywords cannot be used with comparison operators");
                 }
                 let value = parse_size_literal(&comp.value)?;
-                Ok(SizePredicate {
-                    kind: SizePredicateKind::Comparison { op: comp.op, value },
-                })
+                Ok(SizePredicate::Comparison { op: comp.op, value })
             }
             ArgumentKind::Range(range) => {
                 if range.separator != RangeSeparator::Dots {
@@ -1389,11 +1373,9 @@ impl SizePredicate {
                 {
                     bail!("size range start must be less than or equal to the end");
                 }
-                Ok(SizePredicate {
-                    kind: SizePredicateKind::Range {
-                        min: start,
-                        max: end,
-                    },
+                Ok(SizePredicate::Range {
+                    min: start,
+                    max: end,
                 })
             }
             ArgumentKind::List(_) => bail!("size: lists are not supported"),
@@ -1407,25 +1389,21 @@ impl SizePredicate {
             bail!("size: requires a value");
         }
         if let Some(range) = size_keyword(trimmed) {
-            return Ok(SizePredicate {
-                kind: SizePredicateKind::Range {
-                    min: range.min,
-                    max: range.max,
-                },
+            return Ok(SizePredicate::Range {
+                min: range.min,
+                max: range.max,
             });
         }
         let value = parse_size_literal(trimmed)?;
-        Ok(SizePredicate {
-            kind: SizePredicateKind::Comparison {
-                op: ComparisonOp::Eq,
-                value,
-            },
+        Ok(SizePredicate::Comparison {
+            op: ComparisonOp::Eq,
+            value,
         })
     }
 
     fn matches(&self, size: u64) -> bool {
-        match &self.kind {
-            SizePredicateKind::Comparison { op, value } => match op {
+        match self {
+            SizePredicate::Comparison { op, value } => match op {
                 ComparisonOp::Lt => size < *value,
                 ComparisonOp::Lte => size <= *value,
                 ComparisonOp::Gt => size > *value,
@@ -1433,7 +1411,7 @@ impl SizePredicate {
                 ComparisonOp::Eq => size == *value,
                 ComparisonOp::Ne => size != *value,
             },
-            SizePredicateKind::Range { min, max } => {
+            SizePredicate::Range { min, max } => {
                 if let Some(start) = min
                     && size < *start
                 {

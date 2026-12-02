@@ -118,16 +118,13 @@ fn watch(state: &mut State) {
         state.root,
         state.cache.include_paths()
     );
-    state.watcher = Some(
-        EventWatcher::spawn(
-            state.root.to_string_lossy().into_owned(),
-            state.cache.last_event_id(),
-            0.1,
-            state.cache.ignore_paths(),
-            state.cache.include_paths(),
-        )
-        .1,
-    );
+    state.watcher = Some(EventWatcher::spawn(
+        state.root.to_string_lossy().into_owned(),
+        state.cache.last_event_id(),
+        0.1,
+        state.cache.ignore_paths(),
+        state.cache.include_paths(),
+    ));
 }
 
 /// How long a poll holds the engine for live updates: it waits this long for the

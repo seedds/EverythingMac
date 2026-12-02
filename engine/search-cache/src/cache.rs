@@ -19,7 +19,6 @@ use hashbrown::HashSet;
 use search_cancel::CancellationToken;
 use std::{
     ffi::OsStr,
-    io::ErrorKind,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -804,19 +803,6 @@ impl SearchCache {
             exclusions: self.file_nodes.exclusions.clone(),
             volumes: None,
         }
-    }
-
-    // `Self::scan_path_nonrecursive`function returns index of the constructed node.
-    // - If path is not under the watch root, None is returned.
-    // - Procedure contains metadata fetching, if metadata fetching failed, None is returned.
-    #[allow(dead_code)]
-    fn scan_path_nonrecursive(&mut self, path: &Path) -> Option<SlabIndex> {
-        // Ensure path is under the watch root
-        if path.symlink_metadata().err().map(|e| e.kind()) == Some(ErrorKind::NotFound) {
-            self.remove_node_path(path);
-            return None;
-        };
-        Some(self.create_node_chain(path))
     }
 
     pub fn walk_data<'p>(
