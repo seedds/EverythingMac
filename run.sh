@@ -3,8 +3,10 @@ set -euo pipefail
 PROTOTYPE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$PROTOTYPE_DIR"
 VERSION="$(cat "$REPO_DIR/VERSION")"
-export PATH="$HOME/.cargo/bin:$PATH"
-export RUSTC="$HOME/.cargo/bin/rustc"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+if [[ -z "${RUSTC:-}" && -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustc" ]]; then
+  export RUSTC="${CARGO_HOME:-$HOME/.cargo}/bin/rustc"
+fi
 export CARGO_PROFILE_RELEASE_STRIP=none
 export MACOSX_DEPLOYMENT_TARGET=14.0
 cd "$REPO_DIR"
