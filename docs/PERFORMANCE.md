@@ -16,6 +16,7 @@ An empty query can be faster than a filtered query because it avoids substring m
 
 | Study | What it establishes |
 | --- | --- |
+| [Small filtered sorts](#small-filtered-sorts) | With 3,235 PDFs in a 3.60-million-entry index already sorted by Modified, the first Size sort fell from 76.19 ms to 2.11 ms. Reversing direction took 2.15 ms before and 2.13 ms after. |
 | [Ten-minute index saves](#ten-minute-index-saves) | On 3.60 million entries, peak CPU over one second fell from 160.6% to 56.2% and the median save took 249 ms instead of 294 ms. |
 | [Offscreen changes in the results table](#offscreen-changes-in-the-results-table) | At one change every 1.31 s, whole-app CPU fell from 8.13% to 2.47% of one core for offscreen removals and from 2.93% to 2.19% for offscreen renames. |
 | [Sorted all-files refresh and table redraws](#sorted-all-files-refresh-and-table-redraws) | Refreshing 3.60 million entries sorted by Modified used 4.18 ms of engine CPU instead of 16.15 ms. At one refresh every 1.31 s, updating the visible table used about 5% of one core. |
@@ -42,6 +43,45 @@ Version 0.1.42 removed the sorting cap. References to a 20,000-result cap below
 apply only to the historical versions. The 0.1.40 and 0.1.41 sorting studies use
 the same snapshot; the 0.1.39 study uses a different one. Do not calculate precise
 cross-snapshot speedup ratios. No Windows Everything baseline was measured.
+
+## Small filtered sorts
+
+EverythingMac 0.1.87 builds a column's order across the entire index even when
+only a few files match. The new code sorts just the matches when the column has
+no order, the search matches at most 4,096 entries, and those entries make up
+less than 1/32 of the index. A current filename order can break ties for Size and date
+sorts. Otherwise the engine constructs paths only for the Path column or for
+items tied on the other keys.
+
+Median elapsed time in milliseconds on an Apple M4 Pro with 14 cores, macOS
+27.2.1, using the same private copy of a 3,595,927-entry index in both builds.
+The prior column, when shown, had already been used to sort all files.
+
+| Search | Matches | Sort | Prior column | First, 0.1.87 | First, fixed | Repeat, 0.1.87 | Repeat, fixed |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| `Cargo.lock` | 361 | Size | Modified | 77.42 | 2.86 | 2.84 | 2.86 |
+| `ext:pdf` | 3,235 | Size | Modified | 76.19 | 2.11 | 2.15 | 2.13 |
+| `*.xcodeproj` | 53 | Size | None | 182.19 | 3.11 | 3.16 | 3.07 |
+| `ext:pdf` | 3,235 | Size | None | 178.80 | 2.78 | 2.16 | 2.77 |
+| `ext:pdf` | 3,235 | Path | None | 59.34 | 3.19 | 2.14 | 3.07 |
+| `Cargo.lock` | 361 | Name | None | 103.28 | 3.10 | 2.95 | 3.03 |
+| `ext:pdf` | 3,235 | Modified | None | 183.12 | 2.61 | 2.09 | 2.58 |
+| `*.xcodeproj` | 53 | Created | None | 188.10 | 2.96 | 3.11 | 3.03 |
+| `ext:pdf` | 3,235 | Size | Size | 2.20 | 2.15 | 2.16 | 2.11 |
+| `report` | 4,384 | Size | Modified | 78.69 | 77.49 | 3.31 | 3.19 |
+
+Five pairs of fresh engines per case alternated which build ran first. Each
+engine ran the filtered query before timing, sorted ascending, then reversed
+direction five times. Timing covered setting the sort, running the search,
+and fetching and decoding the first 128 rows or all matches for smaller sets.
+Index loading and AppKit drawing were outside the timed interval. The repeat
+column is the median of 25 direction changes per build per case.
+
+Every timed first page agreed with its full result order. Paging through every
+match confirmed identical IDs in both directions across builds. With no prior
+column order, the largest repeat cost was 0.93 ms extra for Path on 3,235 PDFs.
+The last two rows exercise an already-built Size order and a search above the
+4,096-match limit.
 
 ## Ten-minute index saves
 

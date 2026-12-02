@@ -1,5 +1,5 @@
-//! Reusable, in-memory orders over slab IDs. No metadata reads or result paths are
-//! needed at query time. Mutations are tracked here, including recycled slab IDs.
+//! Sorting uses indexed metadata and tracks mutations, including recycled slab IDs.
+//! Broad searches share orders. A small filtered search can sort just its matches.
 use crate::{FileNodes, SearchCache, SlabIndex, SlabNode};
 use fswalk::NodeFileType;
 use hashbrown::HashSet;
@@ -24,6 +24,7 @@ const COLUMNS: [SortColumn; 6] = [
     SortColumn::Ctime,
     SortColumn::AllocatedSize,
 ];
+const MAX_DIRECT_SORT: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct SortIndexes {
@@ -133,8 +134,8 @@ impl SearchCache {
         Some(nodes)
     }
 
-    /// Sort unique, live IDs returned by this cache's search. Small result sets use
-    /// integer ranks; broad searches filter a preordered ID array with a bitset.
+    /// Sort unique, live IDs returned by this cache's search. Small, sparse sets
+    /// can skip building a full order. Once built, its ranks serve later searches.
     /// Cancellation leaves the engine's published results untouched.
     pub fn sort_results(
         &mut self,
@@ -147,24 +148,32 @@ impl SearchCache {
         if results.len() < 2 {
             return Some(());
         }
-        self.ensure_sort_index(column);
-        token.is_cancelled()?;
-        let order = self.sort_indexes.orders[column as usize].as_ref().unwrap();
-        if results.len() == order.ids.len() {
-            results.clone_from(&order.ids);
-        } else if results.len().saturating_mul(32) < order.ids.len() {
-            results.sort_unstable_by_key(|id| order.ranks[id.get()]);
+        let sparse = results.len().saturating_mul(32) < self.file_nodes.len();
+        if sparse
+            && results.len() <= MAX_DIRECT_SORT
+            && self.sort_indexes.orders[column as usize].is_none()
+        {
+            self.sort_matches(results, column);
         } else {
-            let mut included = vec![0u64; order.ranks.len().div_ceil(64)];
-            for (i, id) in results.iter().enumerate() {
-                token.is_cancelled_sparse(i)?;
-                included[id.get() / 64] |= 1 << (id.get() % 64);
-            }
-            results.clear();
-            for (i, id) in order.ids.iter().enumerate() {
-                token.is_cancelled_sparse(i)?;
-                if included[id.get() / 64] & (1 << (id.get() % 64)) != 0 {
-                    results.push(*id);
+            self.ensure_sort_index(column);
+            token.is_cancelled()?;
+            let order = self.sort_indexes.orders[column as usize].as_ref().unwrap();
+            if results.len() == order.ids.len() {
+                results.clone_from(&order.ids);
+            } else if sparse {
+                results.sort_unstable_by_key(|id| order.ranks[id.get()]);
+            } else {
+                let mut included = vec![0u64; order.ranks.len().div_ceil(64)];
+                for (i, id) in results.iter().enumerate() {
+                    token.is_cancelled_sparse(i)?;
+                    included[id.get() / 64] |= 1 << (id.get() % 64);
+                }
+                results.clear();
+                for (i, id) in order.ids.iter().enumerate() {
+                    token.is_cancelled_sparse(i)?;
+                    if included[id.get() / 64] & (1 << (id.get() % 64)) != 0 {
+                        results.push(*id);
+                    }
                 }
             }
         }
@@ -172,6 +181,32 @@ impl SearchCache {
             results.reverse();
         }
         token.is_cancelled()
+    }
+
+    fn sort_matches(&self, ids: &mut [SlabIndex], column: SortColumn) {
+        let nodes = &self.file_nodes;
+        // OsString orders the stored path bytes, including separators, as path_order does.
+        let path = |id: &SlabIndex| nodes.node_path(*id).unwrap().into_os_string();
+        if column == SortColumn::FullPath {
+            ids.sort_by_cached_key(path);
+            return;
+        }
+        // Numeric columns break ties by the same name, type and path order.
+        if let Some(names) = &self.sort_indexes.orders[SortColumn::Filename as usize]
+            && !names.rebuild
+            && names.dirty.is_empty()
+        {
+            ids.sort_unstable_by_key(|id| (numeric(&nodes[*id], column), names.ranks[id.get()]));
+            return;
+        }
+        let key = |id: &SlabIndex| sort_key(&nodes[*id], column);
+        ids.sort_unstable_by_key(key);
+        // Build a path once per tied item. Unique keys need no path at all.
+        for tied in ids.chunk_by_mut(|a, b| key(a) == key(b)) {
+            if tied.len() > 1 {
+                tied.sort_by_cached_key(path);
+            }
+        }
     }
 
     fn ensure_sort_index(&mut self, column: SortColumn) {
@@ -295,6 +330,10 @@ fn numeric(node: &SlabNode, column: SortColumn) -> i64 {
         _ => 0,
     }
 }
+fn sort_key(node: &SlabNode, column: SortColumn) -> (i64, &str, u8) {
+    (numeric(node, column), name(node), type_order(node))
+}
+
 fn compare(nodes: &FileNodes, a: SlabIndex, b: SlabIndex, column: SortColumn) -> Ordering {
     let path = || {
         nodes
@@ -307,10 +346,8 @@ fn compare(nodes: &FileNodes, a: SlabIndex, b: SlabIndex, column: SortColumn) ->
     if column == SortColumn::FullPath {
         return path();
     }
-    numeric(&nodes[a], column)
-        .cmp(&numeric(&nodes[b], column))
-        .then_with(|| name(&nodes[a]).cmp(name(&nodes[b])))
-        .then_with(|| type_order(&nodes[a]).cmp(&type_order(&nodes[b])))
+    sort_key(&nodes[a], column)
+        .cmp(&sort_key(&nodes[b], column))
         .then_with(path)
 }
 
@@ -402,6 +439,55 @@ mod tests {
     }
 
     #[test]
+    fn small_filtered_sorts_match_full_orders_without_building_them() {
+        let temp = tempdir::TempDir::new("sort-small").unwrap();
+        let root = temp.path();
+        // Identical names and sizes, with a directory and two paths whose
+        // byte ordering differs from their component ordering ("a." vs "a/").
+        for dir in ["a", "a.txt", "z/twin"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for path in ["a/twin", "a.txt/twin", "unread"] {
+            fs::write(root.join(path), "same").unwrap();
+        }
+        for i in 0..160 {
+            fs::write(root.join(format!("filler-{i}")), []).unwrap();
+        }
+        let mut cache = SearchCache::walk_fs(root);
+        let matches = ["z/twin", "a/twin", "a.txt/twin", "unread"]
+            .map(|path| cache.node_index_for_path(&root.join(path)).unwrap());
+        cache.expand_file_nodes(&matches[1..3]); // Leave one file's metadata unknown.
+        let token = CancellationToken::noop();
+        let mut direct = Vec::new();
+        for column in COLUMNS {
+            for descending in [false, true] {
+                let mut rows = matches.to_vec();
+                cache
+                    .sort_results(&mut rows, column, descending, token)
+                    .unwrap();
+                direct.push((column, descending, rows));
+            }
+        }
+        assert!(
+            built(&cache).is_empty(),
+            "sorting a few matches built a full order"
+        );
+
+        for (column, descending, rows) in direct {
+            let mut all = cache
+                .search_empty_sorted(column, descending, token)
+                .unwrap();
+            all.retain(|id| matches.contains(id));
+            assert_eq!(rows, all, "{column:?} descending={descending}");
+            let mut cached = matches.to_vec();
+            cache
+                .sort_results(&mut cached, column, descending, token)
+                .unwrap();
+            assert_eq!(cached, all);
+        }
+    }
+
+    #[test]
     fn metadata_backfill_keeps_name_and_path_orders() {
         let temp = tempdir::TempDir::new("sort-backfill").unwrap();
         for dir in ["a", "b", "c"] {
@@ -450,6 +536,9 @@ mod tests {
             fs::create_dir(temp.path().join(dir)).unwrap();
             fs::write(temp.path().join(dir).join("same"), dir).unwrap();
         }
+        for i in 0..64 {
+            fs::write(temp.path().join(format!("filler-{i}")), []).unwrap();
+        }
         let mut cache = SearchCache::walk_fs(temp.path());
         let _ = order_ids(&mut cache, SortColumn::Filename);
         let _ = order_ids(&mut cache, SortColumn::FullPath);
@@ -468,6 +557,20 @@ mod tests {
         assert!(cache.store_indexed_metadata(&[(identity, directory)]));
         assert!(!is_clean(&cache, SortColumn::Filename));
         assert!(is_clean(&cache, SortColumn::FullPath));
+        // Both dates are unknown. The old name ranks still put the file first.
+        let file = cache
+            .node_index_for_path(&temp.path().join("a/same"))
+            .unwrap();
+        let mut tied_dates = vec![file, id];
+        cache
+            .sort_results(
+                &mut tied_dates,
+                SortColumn::Mtime,
+                false,
+                CancellationToken::noop(),
+            )
+            .unwrap();
+        assert_eq!(tied_dates, [id, file]);
         let maintained = order_ids(&mut cache, SortColumn::Filename);
         let same: Vec<_> = maintained
             .iter()
@@ -499,7 +602,7 @@ mod tests {
         let mut empty = Vec::new();
         assert!(
             cache
-                .sort_results(&mut empty, SortColumn::Mtime, true, CancellationToken::noop())
+                .sort_results(&mut empty, SortColumn::Mtime, true, token)
                 .is_some()
         );
         let mut single = vec![id];
