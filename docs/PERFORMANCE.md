@@ -16,6 +16,7 @@ An empty query can be faster than a filtered query because it avoids substring m
 
 | Study | What it establishes |
 | --- | --- |
+| [Offscreen changes in the results table](#offscreen-changes-in-the-results-table) | At one change every 1.31 s, whole-app CPU fell from 8.13% to 2.47% of one core for offscreen removals and from 2.93% to 2.19% for offscreen renames. |
 | [Sorted all-files refresh and table redraws](#sorted-all-files-refresh-and-table-redraws) | Refreshing 3.60 million entries sorted by Modified used 4.18 ms of engine CPU instead of 16.15 ms. At one refresh every 1.31 s, updating the visible table used about 5% of one core. |
 | [Compared with Cardinal 0.1.23](#compared-with-cardinal-0123) | On the same Mac and the same 5.83 million entries, EverythingMac 0.1.81's engine scanned `/` in 13.2 s instead of 16.2 s, opened its saved index in 1.68 s instead of 3.56 s, and answered six searches 2.4–63 times faster; saving took 0.84 s instead of 0.68 s, and memory and index size were about the same. |
 | [Event log, 0.1.78](#event-log-0178) | Keeping the Events tab's list took 0.02–0.6 ms of engine time per 20,000 file events instead of 5.1–5.3 ms; listing its 500 entries while the tab is open takes 0.17 ms instead of 0.13 ms. |
@@ -72,6 +73,39 @@ Percentages are relative to one CPU core. The difference includes configuring
 cells, AppKit layout and painting inside the app. Even when every visible row
 stayed identical, the table configured all 140 cells on each refresh. The test
 used scripted removals on a snapshot to keep filesystem replay out of the measurement.
+
+## Offscreen changes in the results table
+
+The baseline for the 2026-12-02 comparison was `8f7a9e7`, which includes the
+sorted-search fix above. Both release builds used the same engine and disposable
+index of 3,596,185 entries on an Apple M4 Pro with 14 cores running macOS 27.2.1. The
+1,200 × 800 window showed 28 rows and five columns, sorted by Modified, newest
+first. Each background search followed either one offscreen removal or a simulated
+offscreen rename that removed one path and added another in the same refresh.
+The check compared all 28 visible rows after every change and verified the
+rendered filenames and table row count.
+
+Three pairs of runs alternated which build went first. Each run measured 15
+refreshes per workload in three blocks, with a warmup before each block. CPU is
+total process CPU time divided by elapsed time, expressed as a percentage of one
+core. The refresh interval averaged 1.31 seconds.
+
+| Offscreen change | App CPU before | App CPU after | CPU time saved per refresh | Table draws per refresh, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Remove a file | 8.13% | 2.47% | 74.2 ms (69.6%) | 24.1 → 1 |
+| Rename a file, preserving the result count | 2.93% | 2.19% | 9.7 ms (25.2%) | 1 → 0 |
+
+Both workloads went from 140 cell configurations per refresh to zero. Removal
+CPU ranged from 6.98% to 10.35% before and 2.39% to 2.53% after. All three pairs
+showed a saving for both workloads.
+
+Skipping unchanged cell writes alone still produced 370 table draws over 15
+offscreen removals. Suppressing the explicit first draw also produced 370 draws
+while the app used `noteNumberOfRowsChanged()`. That AppKit method animates
+insertions and removals at the end of a view-based table. Applying the same row
+count change without animation produced 15 draws over 15 removals with first-draw
+timing enabled. When the count, selection and visible cells
+stay the same, the app can finish a background refresh without requesting a draw.
 
 ## Compared with Cardinal 0.1.23
 

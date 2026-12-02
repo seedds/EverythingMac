@@ -1,8 +1,34 @@
 import AppKit
 import SwiftUI
 
+fileprivate enum ResultCellContent: Equatable {
+  case loading
+  case name(path: String, directory: Bool, highlights: [String], sensitive: Bool)
+  case path(String, highlights: [String], sensitive: Bool)
+  case size(Int64?)
+  case date(UInt32?)
+
+  init(_ item: Row?, column: String, highlights: [String], sensitive: Bool) {
+    guard let item else { self = .loading; return }
+    switch column {
+    case "Name":
+      self = .name(path: item.path, directory: item.is_directory, highlights: highlights, sensitive: sensitive)
+    case "Path":
+      let parent = item.path == "/" ? "/" : (item.path as NSString).deletingLastPathComponent
+      self = .path(parent, highlights: highlights, sensitive: sensitive)
+    case "Size": self = .size(item.is_directory ? nil : item.allocated_size)
+    case "Created": self = .date(item.created)
+    default: self = .date(item.modified)
+    }
+  }
+}
+
 final class ResultCell: NSTableCellView {
-  var representedPath: String?
+  fileprivate var content: ResultCellContent?
+  var representedPath: String? {
+    if case let .name(path, _, _, _) = content { return path }
+    return nil
+  }
 }
 
 final class ResultsView: NSTableView {
@@ -201,12 +227,18 @@ struct ResultsTable: NSViewRepresentable {
       suppressSelection = true
       defer { suppressSelection = false }
       if replaced && !model.backgroundResult { table.deselectAll(nil) }
-      // A full reload releases AppKit's old row state when the count
-      // changes dramatically. Repeated same-count searches can reuse
-      // visible cells without rebuilding their constraints.
-      if table.numberOfRows != model.total {
+      let oldCount = table.numberOfRows
+      var redrawTable = !model.backgroundResult || oldCount != model.total
+      if oldCount != model.total {
         if replaced && model.backgroundResult {
-          table.noteNumberOfRowsChanged()
+          // Rows are display positions. Resize at the end and rebind any
+          // shifted cells below. noteNumberOfRowsChanged animates even an
+          // offscreen deletion, repeatedly repainting unchanged visible rows.
+          if oldCount < model.total {
+            table.insertRows(at: IndexSet(integersIn: oldCount..<model.total), withAnimation: [])
+          } else {
+            table.removeRows(at: IndexSet(integersIn: model.total..<oldCount), withAnimation: [])
+          }
         } else {
           table.reloadData()
         }
@@ -216,32 +248,46 @@ struct ResultsTable: NSViewRepresentable {
         let selection = restored.intersection(IndexSet(integersIn: 0..<model.total))
         if selection != table.selectedRowIndexes {
           table.selectRowIndexes(selection, byExtendingSelection: false)
+          redrawTable = true
         }
         model.restoredSelection = nil
       }
-      if replaced {
-        // The first-draw measurement needs a table draw for the new generation.
-        table.awaitingFirstDraw = model.pendingDraw != nil
+      let damage = updateCells(table, replaced: replaced, trackDamage: replaced && !redrawTable)
+      guard replaced else { return }
+      if redrawTable {
         table.needsDisplay = true
+      } else if !damage.isNull {
+        table.setNeedsDisplay(damage)
+      } else {
+        // This background result is already on screen. There is no first draw to time.
+        model.pendingDraw = nil
       }
+      table.awaitingFirstDraw = model.pendingDraw != nil
+    }
+    private func updateCells(_ table: ResultsView, replaced: Bool, trackDamage: Bool) -> NSRect {
       let dirty = model.dirtyRows
       model.dirtyRows = IndexSet()
-      let range = table.rows(in: table.visibleRect)
-      guard range.location != NSNotFound && range.location < model.total else { return }
+      let viewport = table.visibleRect
+      let range = table.rows(in: viewport)
+      guard range.location != NSNotFound && range.location < model.total else { return .null }
       let visible = range.location..<min(NSMaxRange(range), model.total)
       model.loadVisibleMetadata(range)
       model.ensure(visible.upperBound + 24)
-      // A replaced result set invalidates every cell AppKit holds, including rows it
-      // prepared outside the visible area; otherwise only rows whose page or
-      // metadata arrived need new content.
+      // Check prefetched cells too: AppKit can scroll them into view without
+      // asking its delegate for a new view.
+      var damage = NSRect.null
       table.enumerateAvailableRowViews { rowView, row in
         guard row < model.total, replaced || dirty.contains(row) else { return }
         for (column, descriptor) in table.tableColumns.enumerated() {
-          if let cell = rowView.view(atColumn: column) as? ResultCell {
-            configure(cell, column: descriptor.identifier, row: row)
+          guard let cell = rowView.view(atColumn: column) as? ResultCell else { continue }
+          let changed = configure(cell, column: descriptor.identifier, row: row)
+          if trackDamage && changed && visible.contains(row) {
+            let frame = table.frameOfCell(atColumn: column, row: row).intersection(viewport)
+            if !frame.isEmpty { damage = damage.union(frame) }
           }
         }
       }
+      return damage
     }
     func numberOfRows(in tableView: NSTableView) -> Int { model.total }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int)
@@ -254,35 +300,37 @@ struct ResultsTable: NSViewRepresentable {
       configure(cell, column: column, row: row)
       return cell
     }
-    private func configure(_ cell: ResultCell, column: NSUserInterfaceItemIdentifier, row: Int)
-    {
-      cell.imageView?.image = nil
-      cell.toolTip = nil
-      cell.representedPath = nil
-      guard let item = model.rows[row] else {
-        cell.textField?.stringValue = column.rawValue == "Name" ? "Loading…" : ""
+    @discardableResult
+    private func configure(_ cell: ResultCell, column: NSUserInterfaceItemIdentifier, row: Int) -> Bool {
+      let item = model.rows[row]
+      if item == nil {
+        // A reused placeholder can belong to a different, still unloaded page.
         DispatchQueue.main.async { [weak model] in model?.ensure(row) }
-        return
       }
-      cell.representedPath = item.path
-      guard let label = cell.textField else { return }
-      switch column.rawValue {
-      case "Name":
-        // String-only parsing: URL(fileURLWithPath:) can stat the path on the UI thread.
-        setText(label, (item.path as NSString).lastPathComponent)
+      let content = ResultCellContent(item, column: column.rawValue, highlights: model.highlights,
+        sensitive: !model.highlights.isEmpty && model.displayedSensitive)
+      let changed = cell.content != content
+      if case .name = content, let item, changed || cell.imageView?.image == nil {
         icon(item, cell: cell)
-      case "Path":
-        setText(
-          label, item.path == "/" ? "/" : (item.path as NSString).deletingLastPathComponent)
-      case "Size":
-        label.stringValue =
-          item.is_directory ? "—" : item.allocated_size.map(Self.sizes.string(fromByteCount:)) ?? "—"
-      default:
-        label.stringValue =
-          (column.rawValue == "Created" ? item.created : item.modified).map {
-            Self.dates.string(from: Date(timeIntervalSince1970: Double($0)))
-          } ?? "—"
       }
+      guard changed, let label = cell.textField else { return false }
+      cell.content = content
+      switch content {
+      case .loading:
+        cell.imageView?.image = nil
+        label.stringValue = column.rawValue == "Name" ? "Loading…" : ""
+      case let .name(path, _, highlights, sensitive):
+        setText(label, (path as NSString).lastPathComponent, highlights: highlights, sensitive: sensitive)
+      case let .path(parent, highlights, sensitive):
+        setText(label, parent, highlights: highlights, sensitive: sensitive)
+      case let .size(bytes):
+        let text = bytes.map(Self.sizes.string(fromByteCount:)) ?? "—"
+        if label.stringValue != text { label.stringValue = text }
+      case let .date(time):
+        let text = time.map { Self.dates.string(from: Date(timeIntervalSince1970: Double($0))) } ?? "—"
+        if label.stringValue != text { label.stringValue = text }
+      }
+      return true
     }
     static let sizes: ByteCountFormatter = {
       let formatter = ByteCountFormatter()
@@ -301,11 +349,11 @@ struct ResultsTable: NSViewRepresentable {
       return paragraph
     }()
     /// Builds attributed text only when a highlighted term occurs in the value.
-    private func setText(_ label: NSTextField, _ string: String) {
+    private func setText(_ label: NSTextField, _ string: String, highlights: [String], sensitive: Bool) {
       let text = string as NSString
       var ranges: [NSRange] = []
-      let options: NSString.CompareOptions = model.displayedSensitive ? [] : [.caseInsensitive]
-      for term in model.highlights where !term.isEmpty {
+      let options: NSString.CompareOptions = sensitive ? [] : [.caseInsensitive]
+      for term in highlights where !term.isEmpty {
         var start = 0
         while start < text.length {
           let found = text.range(
@@ -317,7 +365,9 @@ struct ResultsTable: NSViewRepresentable {
         }
       }
       guard !ranges.isEmpty else {
-        label.stringValue = string
+        if label.stringValue != string || label.objectValue is NSAttributedString {
+          label.stringValue = string
+        }
         return
       }
       let value = NSMutableAttributedString(
@@ -331,7 +381,7 @@ struct ResultsTable: NSViewRepresentable {
         value.addAttribute(
           .backgroundColor, value: NSColor.findHighlightColor.withAlphaComponent(0.45), range: range)
       }
-      label.attributedStringValue = value
+      if !label.attributedStringValue.isEqual(to: value) { label.attributedStringValue = value }
     }
     private func makeCell(_ identifier: NSUserInterfaceItemIdentifier) -> ResultCell {
       let cell = ResultCell()
@@ -373,9 +423,10 @@ struct ResultsTable: NSViewRepresentable {
       return cell
     }
     private func icon(_ row: Row, cell: ResultCell) {
-      cell.imageView?.image = icons.image(row) { [weak self] key, image in
+      let image = icons.image(row) { [weak self] key, image in
         self?.iconLoaded(key, image)
       }
+      if cell.imageView?.image !== image { cell.imageView?.image = image }
     }
     /// Shows a finished icon in matching visible cells. Visible rows whose request
     /// was skipped while the loader was saturated are requested again.
@@ -392,7 +443,7 @@ struct ResultsTable: NSViewRepresentable {
           let current = model.rows[index], visible.representedPath == current.path
         else { continue }
         if FileIcons.key(current) == key {
-          visible.imageView?.image = image
+          if visible.imageView?.image !== image { visible.imageView?.image = image }
         } else if visible.imageView?.image == nil {
           icon(current, cell: visible)
         }

@@ -133,10 +133,57 @@ final class SelfCheck {
       guard let column = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "Size" }),
         table.tableColumns[column].title == "Size",
         let sizeCell = table.view(atColumn: column, row: 0, makeIfNecessary: false) as? NSTableCellView,
-        let bytes = row.allocated_size,
-        sizeCell.textField?.stringValue == ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let sizeLabel = sizeCell.textField, let nameLabel = cell.textField, let bytes = row.allocated_size,
+        sizeLabel.stringValue == ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
       else { return "Size column does not render allocated bytes" }
+      return cellUpdateError(row, bytes: bytes, name: nameLabel, size: sizeLabel)
     }
+    return nil
+  }
+  private func cellUpdateError(_ row: Row, bytes: Int64, name: NSTextField, size: NSTextField) -> String? {
+    func refresh() {
+      model.dirtyRows.insert(row.index)
+      model.revision &+= 1
+      model.tableUpdate?()
+    }
+    let highlights = model.highlights, sensitive = model.displayedSensitive
+    var sizeWrites = 0, nameWrites = 0
+    let sizeObserver = size.observe(\.stringValue) { _, _ in sizeWrites += 1 }
+    let nameObserver = name.observe(\.attributedStringValue) { _, _ in nameWrites += 1 }
+    defer {
+      sizeObserver.invalidate()
+      nameObserver.invalidate()
+      model.rows[row.index] = row
+      model.highlights = highlights
+      model.displayedSensitive = sensitive
+      refresh()
+    }
+    refresh()
+    guard sizeWrites == 0, nameWrites == 0 else { return "Unchanged result cells were rewritten" }
+    let changedBytes = bytes + 4 * 1024 * 1024
+    model.rows[row.index] = Row(index: row.index, id: row.id, path: row.path, size: row.size,
+      allocated_size: changedBytes, modified: row.modified, created: row.created,
+      is_directory: row.is_directory, metadata_loaded: true)
+    refresh()
+    let expected = ByteCountFormatter.string(fromByteCount: changedBytes, countStyle: .file)
+    guard sizeWrites > 0, nameWrites == 0, size.stringValue == expected
+    else { return "Size-only update did not stay in its column" }
+    checks.append("Table skips unchanged cells and updates a changed size")
+
+    // The filename stays on screen as its highlight moves and then clears.
+    model.highlights = ["RAW"]
+    model.displayedSensitive = false
+    refresh()
+    let suffix = (name.stringValue as NSString).range(of: "raw").location
+    guard suffix != NSNotFound,
+      name.attributedStringValue.attribute(.backgroundColor, at: 0, effectiveRange: nil) == nil,
+      name.attributedStringValue.attribute(.backgroundColor, at: suffix, effectiveRange: nil) != nil
+    else { return "Reused filename did not update its highlight" }
+    model.displayedSensitive = true
+    refresh()
+    guard name.attributedStringValue.attribute(.backgroundColor, at: suffix, effectiveRange: nil) == nil
+    else { return "Reused filename retained its case-insensitive highlight" }
+    checks.append("Reused filenames update highlights and respect case sensitivity")
     return nil
   }
   func next() {
