@@ -10,12 +10,13 @@ folder walks, idle work, filters, index checks, reading sizes and dates, full sc
 memory for names, pauses during large changes, and the event log;
 the other matching study covers the 0.1.55 changes, and the versioned sorting studies
 cover historical releases.
-The sorting studies used an Apple M4 Pro (14 cores, 48 GiB RAM) on macOS 27.0.
+The 0.1.39–0.1.41 sorting studies used an Apple M4 Pro (14 cores, 48 GiB RAM) on macOS 27.0.
 Search/sort times exclude index opening and UI rendering unless a table says otherwise.
 An empty query can be faster than a filtered query because it avoids substring matching.
 
 | Study | What it establishes |
 | --- | --- |
+| [Sort order after deletions](#sort-order-after-deletions) | With 3.60 million results sorted by Modified, deleting four offscreen files near the middle reduced engine CPU per refresh from 4.27 to 1.44 ms and whole-app CPU through the first draw from 27.47 to 22.75 ms. |
 | [Small filtered sorts](#small-filtered-sorts) | With 3,235 PDFs in a 3.60-million-entry index already sorted by Modified, the first Size sort fell from 76.19 ms to 2.11 ms. Reversing direction took 2.15 ms before and 2.13 ms after. |
 | [Ten-minute index saves](#ten-minute-index-saves) | On 3.60 million entries, peak CPU over one second fell from 160.6% to 56.2% and the median save took 249 ms instead of 294 ms. |
 | [Offscreen changes in the results table](#offscreen-changes-in-the-results-table) | At one change every 1.31 s, whole-app CPU fell from 8.13% to 2.47% of one core for offscreen removals and from 2.93% to 2.19% for offscreen renames. |
@@ -43,6 +44,47 @@ Version 0.1.42 removed the sorting cap. References to a 20,000-result cap below
 apply only to the historical versions. The 0.1.40 and 0.1.41 sorting studies use
 the same snapshot; the 0.1.39 study uses a different one. Do not calculate precise
 cross-snapshot speedup ratios. No Windows Everything baseline was measured.
+
+## Sort order after deletions
+
+EverythingMac 0.1.88 copied the entire sorted list and rebuilt every file's
+rank after a deletion. The fix removes the deleted positions together, keeps
+the sorted list in its existing buffer, and updates ranks from the first
+removed position onward. Modified is stored oldest first, so deleting an older
+file moves more entries when the window shows the newest files first.
+
+Median CPU milliseconds per refresh on a 14-core Apple M4 Pro running macOS
+27.2.1. Both release builds used the same private snapshot with 3,596,441
+results, an empty query and the Modified column sorted newest first. Positions
+are measured from the top of that list. Every deleted file was offscreen.
+
+| Files deleted in one refresh | Engine, 0.1.88 | Engine, fixed | Whole app, 0.1.88 | Whole app, fixed |
+| --- | ---: | ---: | ---: | ---: |
+| 1 near the 5th percentile | 4.24 | 0.58 | 26.01 | 18.87 |
+| 1 near the 50th percentile | 4.24 | 1.50 | 23.21 | 23.27 |
+| 1 near the 95th percentile | 4.39 | 2.26 | 27.56 | 22.79 |
+| 4 adjacent near the 50th percentile | 4.27 | 1.44 | 27.47 | 22.75 |
+| 8 spread from the 5th to the 95th percentile | 5.12 | 2.19 | 27.15 | 24.34 |
+
+The engine measurement covers refreshing the sorted results and reading the
+first 128 rows after applying the deletion events. The whole-app measurement
+starts just after unlinking the disposable files and includes applying the
+removals, running the search and drawing the visible AppKit table. Both
+timers count CPU across all process threads. Filesystem watching and periodic
+saves were disabled for these runs to isolate the cost of each refresh.
+
+Six pairs of fresh processes alternated which build ran first. Each process
+warmed all five workloads, then ran each eight times in rotating order, giving
+48 measured refreshes per table cell. After every engine refresh the entire
+result order matched the previous order with exactly the deleted IDs removed.
+Each window refresh showed the expected total, the same 128 first-page rows
+and the same cell text in all 28 visible rows.
+
+Every pair used less engine CPU in every workload. For one deletion near the
+middle, whole-app CPU showed no clear change. Across the six pairs the fixed
+app ranged from 7.14 ms more CPU to 8.96 ms less, and its pooled main-thread
+median rose from 10.44 to 13.31 ms. For four adjacent deletions and eight
+scattered deletions, five of the six pairs used less whole-app CPU.
 
 ## Small filtered sorts
 

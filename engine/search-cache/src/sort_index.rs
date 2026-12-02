@@ -51,9 +51,72 @@ impl Order {
         let size = self.ids.iter().map(|id| id.get() + 1).max().unwrap_or(0);
         self.ranks.resize(size, u32::MAX);
         self.ranks.fill(u32::MAX);
-        for (rank, id) in self.ids.iter().enumerate() {
+        self.rank_from(0);
+    }
+
+    fn rank_from(&mut self, first: usize) {
+        for (rank, id) in self.ids.iter().enumerate().skip(first) {
             self.ranks[id.get()] = rank as u32;
         }
+    }
+
+    /// Remove sorted positions in place. Only IDs from the first hole onward move.
+    fn remove_positions(&mut self, positions: &[u32]) -> usize {
+        let Some((&first, rest)) = positions.split_first() else {
+            return self.ids.len();
+        };
+        let mut write = first as usize;
+        let mut read = write + 1;
+        for &position in rest {
+            let end = position as usize;
+            self.ids.copy_within(read..end, write);
+            write += end - read;
+            read = end + 1;
+        }
+        self.ids.copy_within(read.., write);
+        self.ids.truncate(self.ids.len() - positions.len());
+        first as usize
+    }
+
+    fn update(&mut self, nodes: &FileNodes, column: SortColumn) {
+        let mut removed = Vec::new();
+        let mut changed = Vec::new();
+        for id in self.dirty.drain() {
+            // A reused slab ID has both an old position and a live replacement.
+            if let Some(rank) = self.ranks.get_mut(id.get())
+                && *rank != u32::MAX
+            {
+                removed.push(*rank);
+                *rank = u32::MAX;
+            }
+            if nodes.get(id).is_some() {
+                changed.push(id);
+            }
+        }
+        removed.sort_unstable();
+        let first = self.remove_positions(&removed);
+        if changed.is_empty() {
+            self.rank_from(first);
+            while self.ranks.last() == Some(&u32::MAX) {
+                self.ranks.pop();
+            }
+            return;
+        }
+
+        changed.sort_unstable_by(|a, b| compare(nodes, *a, *b, column));
+        let mut merged = Vec::with_capacity(self.ids.len() + changed.len());
+        let mut start = 0;
+        // Locate changed entries with binary searches, then copy intact spans.
+        for id in changed {
+            let end = start
+                + self.ids[start..].partition_point(|old| compare(nodes, *old, id, column).is_lt());
+            merged.extend_from_slice(&self.ids[start..end]);
+            merged.push(id);
+            start = end;
+        }
+        merged.extend_from_slice(&self.ids[start..]);
+        self.ids = merged;
+        self.rank();
     }
 }
 impl SortIndexes {
@@ -214,48 +277,7 @@ impl SearchCache {
             && !order.rebuild
         {
             if !order.dirty.is_empty() {
-                // Unchanged entries retain their relative order. Remove obsolete
-                // versions (including deleted/reused IDs), then merge only changes.
-                let mut removed: Vec<_> = order
-                    .dirty
-                    .iter()
-                    .filter_map(|id| order.ranks.get(id.get()).copied())
-                    .filter(|rank| *rank != u32::MAX)
-                    .collect();
-                removed.sort_unstable();
-                let mut removed = removed.into_iter().peekable();
-                let mut position = 0u32;
-                order.ids.retain(|_| {
-                    let keep = removed.peek() != Some(&position);
-                    if !keep {
-                        removed.next();
-                    }
-                    position += 1;
-                    keep
-                });
-                let mut changed: Vec<_> = order
-                    .dirty
-                    .drain()
-                    .filter(|id| self.file_nodes.get(*id).is_some())
-                    .collect();
-                changed.sort_unstable_by(|a, b| compare(&self.file_nodes, *a, *b, column));
-                let mut merged = Vec::with_capacity(order.ids.len() + changed.len());
-                let mut start = 0;
-                // Locate changed entries with binary searches, then copy intact
-                // spans. Comparing paths against every unchanged file would
-                // turn a single filesystem event back into millions of allocations.
-                for id in changed {
-                    let end = start
-                        + order.ids[start..].partition_point(|old| {
-                            compare(&self.file_nodes, *old, id, column).is_lt()
-                        });
-                    merged.extend_from_slice(&order.ids[start..end]);
-                    merged.push(id);
-                    start = end;
-                }
-                merged.extend_from_slice(&order.ids[start..]);
-                order.ids = merged;
-                order.rank();
+                order.update(&self.file_nodes, column);
             }
             self.sort_indexes.orders[column as usize] = Some(order);
             return;
@@ -414,6 +436,74 @@ mod tests {
             .into_iter()
             .filter(|column| cache.sort_indexes.orders[*column as usize].is_some())
             .collect()
+    }
+
+    #[test]
+    fn deletions_keep_the_order_buffer_and_repair_survivor_ranks() {
+        use everything_mac_sdk::{EventFlag, FsEvent};
+
+        let temp = tempdir::TempDir::new("sort-deletions").unwrap();
+        let root = temp.path();
+        for name in ["!", "a", "b", "c", "d", "zzzz-next", "zzzz-last"] {
+            fs::write(root.join(name), []).unwrap();
+        }
+        let mut cache = SearchCache::walk_fs(root);
+        let column = SortColumn::Filename;
+        let mut expected = order_ids(&mut cache, column);
+        let event = |path, flag| FsEvent { path, flag, id: 0 };
+        let buffer = cache.sort_indexes.orders[column as usize]
+            .as_ref()
+            .unwrap()
+            .ids
+            .as_ptr();
+        for batch in [&["zzzz-next"][..], &["!", "b", "c", "zzzz-last"]] {
+            let mut deleted = Vec::new();
+            let mut events = Vec::new();
+            for name in batch {
+                let path = root.join(name);
+                deleted.push(cache.node_index_for_path(&path).unwrap());
+                fs::remove_file(&path).unwrap();
+                events.push(event(path, EventFlag::ItemRemoved));
+            }
+            assert!(cache.handle_fs_events(events).unwrap());
+            expected.retain(|id| !deleted.contains(id));
+            assert_eq!(order_ids(&mut cache, column), expected);
+            let order = cache.sort_indexes.orders[column as usize].as_ref().unwrap();
+            assert_eq!(
+                order.ids.as_ptr(),
+                buffer,
+                "deletions replaced the order buffer"
+            );
+            for (rank, id) in expected.iter().enumerate() {
+                assert_eq!(order.ranks[id.get()], rank as u32);
+            }
+            for id in deleted {
+                assert_eq!(
+                    order.ranks.get(id.get()).copied().unwrap_or(u32::MAX),
+                    u32::MAX
+                );
+            }
+        }
+
+        // A file can disappear before it ever gets a rank, then reuse the slot.
+        let path = root.join("replacement");
+        let notify = |cache: &mut SearchCache, flag| {
+            assert!(
+                cache
+                    .handle_fs_events(vec![event(path.clone(), flag)])
+                    .unwrap()
+            );
+        };
+        fs::write(&path, []).unwrap();
+        notify(&mut cache, EventFlag::ItemCreated);
+        fs::remove_file(&path).unwrap();
+        notify(&mut cache, EventFlag::ItemRemoved);
+        assert_eq!(order_ids(&mut cache, column), expected);
+        fs::write(&path, []).unwrap();
+        notify(&mut cache, EventFlag::ItemCreated);
+        let maintained = order_ids(&mut cache, column);
+        assert!(maintained.contains(&cache.node_index_for_path(&path).unwrap()));
+        assert_eq!(maintained, rebuilt_ids(&mut cache, column));
     }
 
     #[test]
