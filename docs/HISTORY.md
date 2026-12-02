@@ -825,6 +825,21 @@ results sorted by Modified, engine CPU per refresh fell 49–86% relative to
 0.1.88 across five offscreen deletion workloads. Each refresh preserved the
 order of the surviving files. [Deletion measurements](PERFORMANCE.md#sort-order-after-deletions)
 
+## Live folder permissions, search and settings — 0.1.90
+
+Directory permission events now reconcile descendants. On an M4 Pro, a live
+permission grant and revocation both gave the same results as fresh scans.
+Across 12 samples on a 50,000-file subtree, processing an event that preserved
+access took a median of 44.36 ms, compared with 0.004 ms on the 0.1.88
+baseline. The folder walk runs on a background worker. Finder-tag-only events
+still update one item's metadata.
+
+Unicode rename checks matched fresh scans on both case-sensitive and
+case-insensitive APFS. A direct-file search passed only the matching file to
+the bulk-action resolver. Failed settings writes preserved the saved values and
+active shortcut. Search timing now includes the requested sort, with a separate
+matching-only measurement for benchmarks.
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
