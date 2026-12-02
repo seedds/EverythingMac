@@ -808,6 +808,15 @@ with up to two compression workers. On an M4 Pro, the ten-minute save’s one-se
 CPU peak fell from 161.1% to 58.8% with 3.6 million entries.
 [Performance measurements](PERFORMANCE.md#ten-minute-index-saves)
 
+## Sorting small search results — 0.1.88
+
+When a column has no existing sort order, the engine sorts the matches directly
+if there are at most 4,096 and they cover less than 1/32 of the index. Size and
+date sorts can reuse the filename order to break ties. Across ten benchmark
+cases, every result matched 0.1.87 in both directions. The largest increase in
+repeat-sort time was 0.93 ms for Path on 3,235 PDFs with no prior sort order.
+[Small filtered sort measurements](PERFORMANCE.md#small-filtered-sorts)
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
