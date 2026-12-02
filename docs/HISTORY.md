@@ -763,6 +763,42 @@ minutes the app's CPU time, memory, and activity. Paths are public, since redact
 explain nothing. A bridge test checks forwarded levels and fields, and the event-history
 test checks that both rescan reasons are logged; it failed with the reason text changed.
 
+## Index ownership, durable replay, scope, and live-event performance — 0.1.86
+
+A codebase review of `c6b657f` found ten correctness and safety defects and three interactive
+performance bottlenecks across the Swift lifecycle, C bridge, and Rust search cache:
+
+- **Ownership and handle lifecycle:** Isolated `--snapshot` launches stay strictly read-only
+  instead of allowing Enable Live Updates to overwrite the live instance's checkpoint without
+  holding `instance.lock` or persisting preferences. File → Open Index… is now single-flight and
+  transactional (propagating checkpoint errors while keeping the active handle, and skipping
+  saving when `needs_rescan` is set). Quitting during a rescan saves the last installed live
+  handle, and `cn_transfer_selection` carries checkpoint configuration across rescan swaps so a
+  quit racing swap completion still saves cleanly.
+- **Durable replay and off-lock attribute events:** Saved checkpoints clamp `last_event_id` behind
+  the earliest unresolved stalled walk across both `state.stalled` and retry walks/applies until
+  every stalled batch finishes applying. Attribute-only FSEvents moved out of `plan_fs_events`
+  onto `EventScan` on the existing event-walk pool with separate attribute retry tracking,
+  identity-checked `Step::Attributes` application, and a poll-loop deadline guard.
+- **Search scope, Unicode, type transitions, and row caching:** Strict ancestors above a custom
+  monitor root remain in `FileNodes`/`NameIndex` for path reconstruction, multi-segment path
+  queries, and snapshot compatibility, while `get_total_files`, search outputs, `node_index_for_path`,
+  and bridge selection exclude them (with a zero-cost fast path for `/`). Canonical Unicode
+  equivalence moved from whole-query result union into leaf matchers (`PlainNormalized`,
+  `RegexNormalized`, and `ext:`), fixing negated accented queries, regexes, and Folder scopes.
+  `merge_walked` signals structural changes on any directory/non-directory transition (including
+  names-only items) while keeping unchanged names-only symlink rescans non-structural. Swift
+  evicts off-screen cached pages and discards stale in-flight page/fallback replies on metadata
+  changes, and checks `directory` alongside `query` in `displayDependsOnMetadata`.
+- **Snapshot validation safety and cleanup:** `DecodeName` passes raw `(ptr, len)` so
+  `check_structure` compares raw pointers without forming `&'static str` from unowned memory;
+  `PersistentStorage` keeps `slab` and `name_index` crate-internal behind safe metadata/borrowed
+  name accessors. Consolidated snapshot flushing into one borrowed writer, skipped index-wide sort
+  builds for fewer than two results, bounded `FileActions` path resolution (including top-level
+  count pre-checking for Trash via `cn_selection_top_paths`), removed legacy `cn_paths`/`cn_locate`
+  and duplicate example C ABI blocks, and removed unused SDK event conveniences and private
+  engine/Swift helpers.
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
