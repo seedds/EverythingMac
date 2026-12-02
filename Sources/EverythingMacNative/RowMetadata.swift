@@ -45,13 +45,14 @@ extension Model {
       pendingMetadata.removeValue(forKey: index)
     }
     let ticket = displayedGeneration
+    let metaRev = metadataRevision
     for index in range.location..<min(NSMaxRange(range), total) {
       guard let row = rows[index], !row.metadata_loaded, pendingMetadata[index] == nil else { continue }
       let operation = RowMetadataOperation(row: row) { [weak self] operation, loaded in
         guard let self = self, self.pendingMetadata[index] === operation else { return }
         self.pendingMetadata.removeValue(forKey: index)
         guard !self.closed, !operation.isCancelled, self.displayedGeneration == ticket,
-          self.rows[index]?.path == loaded.path else { return }
+          self.metadataRevision == metaRev, self.rows[index]?.path == loaded.path else { return }
         self.rows[index] = loaded
         self.dirtyRows.insert(index)
         self.revision &+= 1

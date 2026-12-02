@@ -37,10 +37,20 @@ struct Reply: Decodable {
   let processed_events: UInt64?
   let events: [FileEvent]?
   let paths: [String]?
-  let indices: [Int]?
   let highlights: [String]?
   let selection_count: Int?
   let ranges: [[Int]]?
+}
+
+enum OpenIndexError: LocalizedError {
+  case checkpoint(Error)
+  case open(Error)
+  var errorDescription: String? {
+    switch self {
+    case .checkpoint(let error): return error.localizedDescription
+    case .open(let error): return error.localizedDescription
+    }
+  }
 }
 
 func decode(_ buffer: CNBuffer) throws -> Reply {
@@ -118,7 +128,7 @@ final class Engine {
   }
 
   /// With `keepCurrent`, the loaded index is replaced only after `path` opens,
-  /// so a failed open leaves it usable; `saveCurrent` checkpoints it first.
+  /// so a failed save or open leaves it usable; `saveCurrent` checkpoints it first.
   func open(
     _ path: String, keepCurrent: Bool = false, saveCurrent: Bool = false,
     completion: @escaping (Result<Reply, Error>) -> Void
@@ -127,8 +137,11 @@ final class Engine {
     cn_cancel_scan()
     queue.async {
       if saveCurrent && self.handle != nil {
-        // Best effort: unsaved live changes are otherwise replayed from FSEvents.
-        _ = try? decode(cn_checkpoint(self.handle, true))
+        do { _ = try decode(cn_checkpoint(self.handle, true)) }
+        catch {
+          DispatchQueue.main.async { completion(.failure(OpenIndexError.checkpoint(error))) }
+          return
+        }
       }
       if !keepCurrent {
         cn_engine_close(self.handle)
@@ -136,6 +149,7 @@ final class Engine {
       }
       var replacement: OpaquePointer?
       let result = Result { try path.withCString { try decode(cn_engine_open($0, &replacement)) } }
+        .mapError { OpenIndexError.open($0) as Error }
       if case .success = result {
         cn_engine_close(self.handle)
         self.handle = replacement
@@ -148,12 +162,12 @@ final class Engine {
 
   func search(
     query: String, directory: String, sensitive: Bool, generation: UInt64,
-    submitted: Double, firstRow: Int = 0, sort: String = "null",
-    completion: @escaping (Result<(Reply, [Row], Double), Error>) -> Void
+    firstRow: Int = 0, sort: String = "null",
+    completion: @escaping (Result<(Reply, [Row]), Error>) -> Void
   ) {
     let request = SearchRequest()
     queue.async {
-      let result = Result { () throws -> (Reply, [Row], Double) in
+      let result = Result { () throws -> (Reply, [Row]) in
         _ = try sort.withCString { try decode(cn_sort(self.handle, $0)) }
         let reply = try query.withCString { q in
           try directory.withCString { d in
@@ -163,7 +177,7 @@ final class Engine {
         let rows =
           reply.status == "ok"
           ? try decode(cn_rows(self.handle, generation, firstRow, 128)).rows ?? [] : []
-        return (reply, rows, ProcessInfo.processInfo.systemUptime - submitted)
+        return (reply, rows)
       }
       DispatchQueue.main.async { completion(result) }
     }
@@ -226,6 +240,7 @@ struct Sample: Codable {
   var snapshot = Preferences.snapshotIndex
   var snapshotDate = ""
   var ready = false
+  var loading = false
   var searching = false
   /// Result-table content version. Not published: the table is notified directly
   /// so row loads never re-render the SwiftUI window.
@@ -350,7 +365,8 @@ struct Sample: Codable {
   var backendMS = 0.0
   @ObservationIgnored var lastSample: Sample?
   @ObservationIgnored var pendingDraw: UInt64?
-  @ObservationIgnored var pendingPages = Set<Int>()
+  @ObservationIgnored var metadataRevision: UInt64 = 0
+  @ObservationIgnored var pendingPageRevision: [Int: UInt64] = [:]
   let metadataQueue: OperationQueue = {
     let queue = OperationQueue()
     queue.name = "everything.mac.row-metadata"
@@ -388,6 +404,8 @@ struct Sample: Codable {
     let snapshotDate: String
     let snapshotOnly: Bool
     let live: Bool
+    let rescanNeeded: Bool
+    let automaticRescanPaused: Bool
   }
 
   func load(restoringOnFailure previous: LoadedIndex? = nil) {
@@ -397,6 +415,7 @@ struct Sample: Codable {
     let epoch = indexEpoch
     generation &+= 1
     ready = false
+    loading = true
     searching = false
     walking = false
     selectionEpoch &+= 1
@@ -405,6 +424,7 @@ struct Sample: Codable {
     selectionCount = 0
     pendingDraw = nil
     rows.removeAll()
+    pendingPageRevision.removeAll()
     cancelMetadata()
     total = 0
     revision &+= 1
@@ -417,10 +437,12 @@ struct Sample: Codable {
     let path = snapshot
     let attributes = try? FileManager.default.attributesOfItem(atPath: path)
     snapshotDate = (attributes?[.modificationDate] as? Date)?.formatted() ?? "Unavailable"
+    let saveCurrent = previous.map { !$0.snapshotOnly && !$0.rescanNeeded } ?? false
     engine.open(
-      path, keepCurrent: previous != nil, saveCurrent: previous.map { !$0.snapshotOnly } ?? false
+      path, keepCurrent: previous != nil, saveCurrent: saveCurrent
     ) { [weak self] result in
       guard let self = self, !self.closed, self.indexEpoch == epoch else { return }
+      self.loading = false
       switch result {
       case .success(let reply):
         self.root = reply.root ?? self.prefs.root
@@ -465,12 +487,22 @@ struct Sample: Codable {
           self.snapshotDate = previous.snapshotDate
           self.snapshotOnly = previous.snapshotOnly
           self.live = previous.live
+          self.rescanNeeded = previous.rescanNeeded
+          self.automaticRescanPaused = previous.automaticRescanPaused
           self.ready = true
-          if !self.snapshotOnly { self.startTimer() }
+          if !self.snapshotOnly {
+            self.refreshCheckpointInformation()
+            self.startTimer()
+          }
           self.inputAt = ProcessInfo.processInfo.systemUptime
           self.submit()
-          self.error =
-            "Cannot open \((path as NSString).lastPathComponent): \(error.localizedDescription). The current index is still loaded."
+          if case OpenIndexError.checkpoint(let saveError) = error {
+            self.error =
+              "Cannot save the current index before switching: \(saveError.localizedDescription). The current index is still loaded."
+          } else {
+            self.error =
+              "Cannot open \((path as NSString).lastPathComponent): \(error.localizedDescription). The current index is still loaded."
+          }
           self.showNotices()
           return
         }
@@ -527,14 +559,14 @@ struct Sample: Codable {
     if inputAt == 0 { inputAt = submittedAt }
     engine.search(
       query: query, directory: directory, sensitive: sensitive,
-      generation: ticket, submitted: submittedAt,
+      generation: ticket,
       firstRow: background ? (visibleStart / 128) * 128 : 0,
       sort: sortKey.isEmpty
         ? "null" : jsonString(["key": sortKey, "direction": sortAscending ? "asc" : "desc"])
     ) { [weak self] result in
       guard let self = self, !self.closed, self.generation == ticket else { return }
       switch result {
-      case .success(let (reply, rows, _)):
+      case .success(let (reply, rows)):
         guard reply.status == "ok" else { self.searching = false; return }
         if !background { self.recordSuccessfulSearch(submittedState, ticket: ticket) }
         self.finishSearch(reply, rows: rows, ticket: ticket, background: background)
@@ -594,9 +626,10 @@ struct Sample: Codable {
     total = reply.total ?? 0
     displayedGeneration = ticket
     cancelMetadata()
+    metadataRevision &+= 1
     self.rows = Dictionary(uniqueKeysWithValues: rows.map { ($0.index, $0) })
     visibleRowsStale = false
-    pendingPages.removeAll()
+    pendingPageRevision.removeAll()
     pendingDraw = ticket
     status = "\(total) results · Rust \(String(format: "%.1f", backendMS)) ms"
     revision &+= 1
@@ -612,12 +645,16 @@ struct Sample: Codable {
   func ensure(_ index: Int) {
     guard index >= 0, index < total, rows[index] == nil, !searching, !closed else { return }
     let start = (index / 128) * 128
-    guard !pendingPages.contains(start) else { return }
-    pendingPages.insert(start)
+    let metaRev = metadataRevision
+    guard pendingPageRevision[start] != metaRev else { return }
+    pendingPageRevision[start] = metaRev
     let ticket = displayedGeneration
     engine.rows(generation: ticket, start: start) { [weak self] loaded in
       guard let self = self, !self.closed, self.displayedGeneration == ticket else { return }
-      self.pendingPages.remove(start)
+      guard self.metadataRevision == metaRev else { return }
+      if self.pendingPageRevision[start] == metaRev {
+        self.pendingPageRevision.removeValue(forKey: start)
+      }
       for row in loaded {
         self.rows[row.index] = row
         self.dirtyRows.insert(row.index)
@@ -630,15 +667,29 @@ struct Sample: Codable {
     }
   }
 
+  /// Drops cached pages outside the viewport and invalidates in-flight page and
+  /// fallback metadata reads so revisiting scrolled-away rows fetches fresh values.
+  func invalidateRowMetadata() {
+    metadataRevision &+= 1
+    pendingPageRevision.removeAll()
+    cancelMetadata()
+    visibleRowsStale = true
+    let first = (visibleStart / 128) * 128
+    rows = rows.filter { $0.key >= first && $0.key < first + 256 }
+  }
+
   /// Re-reads cached rows around the viewport after sizes or dates changed in place.
   /// A row keeps metadata Swift loaded itself while the index has none yet.
   func refreshVisibleRows() {
     guard ready, !searching, !closed, total > 0 else { return }
     let ticket = displayedGeneration
+    let metaRev = metadataRevision
     let first = (visibleStart / 128) * 128
     for start in [first, first + 128] where start < total {
       engine.rows(generation: ticket, start: start) { [weak self] loaded in
-        guard let self = self, !self.closed, self.displayedGeneration == ticket else { return }
+        guard let self = self, !self.closed, self.displayedGeneration == ticket,
+          self.metadataRevision == metaRev
+        else { return }
         var updated = false
         for row in loaded {
           guard let current = self.rows[row.index], current != row else { continue }
@@ -667,14 +718,17 @@ struct Sample: Codable {
   }
 
   func choose() {
+    guard !loading, !scanning, !closed else { return }
     let panel = NSOpenPanel()
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
     if panel.runModal() == .OK, let url = panel.url {
+      guard !loading, !scanning, !closed else { return }
       let previous =
         ready
         ? LoadedIndex(
-          snapshot: snapshot, snapshotDate: snapshotDate, snapshotOnly: snapshotOnly, live: live)
+          snapshot: snapshot, snapshotDate: snapshotDate, snapshotOnly: snapshotOnly, live: live,
+          rescanNeeded: rescanNeeded, automaticRescanPaused: automaticRescanPaused)
         : nil
       snapshotOnly = true
       live = false
@@ -703,7 +757,8 @@ struct Sample: Codable {
       do { try library.flush() }
       catch { DispatchQueue.main.async { library.error = error.localizedDescription } }
     }
-    engine.close(save: !snapshotOnly && ready && !scanning) { [weak self] error in
+    // During a rescan, the last installed live handle is still valid and savable.
+    engine.close(save: !snapshotOnly && ready && !rescanNeeded) { [weak self] error in
       if let error {
         Log.app.error(
           "Cannot save the index on closing: \(error.localizedDescription, privacy: .public)")

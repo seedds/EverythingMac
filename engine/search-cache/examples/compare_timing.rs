@@ -53,7 +53,8 @@ fn main() {
             let scan_ms = ms(started);
             let entries = cache.get_total_files();
             let started = Instant::now();
-            cache.flush_to_file(index).unwrap();
+            cache.flush_snapshot_to_file(index).unwrap();
+            drop(cache);
             println!(
                 "{{\"engine\":\"everythingmac\",\"op\":\"scan\",\"entries\":{entries},\"scan_ms\":{scan_ms:.1},\"save_ms\":{:.1},\"index_bytes\":{}}}",
                 ms(started),

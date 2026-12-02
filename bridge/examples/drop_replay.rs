@@ -7,40 +7,20 @@
 //! events at that rate.
 //!
 //! Usage: drop_replay [FILES]
-// Links the bridge, whose C functions are declared below.
-use everything_mac_native_prototype as _;
+mod common;
+
+use common::reply;
+use everything_mac_native_prototype::{
+    cn_checkpoint, cn_engine_close, cn_engine_open, cn_poll, cn_watch,
+};
 use search_cache::SearchCache;
-use serde_json::Value;
 use std::{
-    ffi::{CString, c_char},
+    ffi::CString,
     fs,
     io::Write,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
-
-#[repr(C)]
-struct Buffer {
-    data: *mut u8,
-    len: usize,
-}
-enum Engine {}
-unsafe extern "C" {
-    fn cn_engine_open(path: *const c_char, out: *mut *mut Engine) -> Buffer;
-    fn cn_watch(engine: *mut Engine, enabled: bool, checkpoint: *const c_char) -> Buffer;
-    fn cn_poll(engine: *mut Engine, since_processed: u64, include_events: bool) -> Buffer;
-    fn cn_checkpoint(engine: *mut Engine, include_events: bool) -> Buffer;
-    fn cn_engine_close(engine: *mut Engine);
-    fn cn_buffer_free(buffer: Buffer);
-}
-
-fn reply(buffer: Buffer) -> Value {
-    let value =
-        serde_json::from_slice(unsafe { std::slice::from_raw_parts(buffer.data, buffer.len) })
-            .unwrap();
-    unsafe { cn_buffer_free(buffer) };
-    value
-}
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -64,7 +44,9 @@ fn main() {
     // Let FSEvents report the files created above before the index's starting point.
     std::thread::sleep(Duration::from_secs(5));
     let index = base.join("index.db");
-    SearchCache::walk_fs(&root).flush_to_file(&index).unwrap();
+    SearchCache::walk_fs(&root)
+        .flush_snapshot_to_file(&index)
+        .unwrap();
     let index = CString::new(index.to_str().unwrap()).unwrap();
     // Events in the checkpoint's folder are ignored, so keep it apart from the root.
     fs::create_dir(base.join("state")).unwrap();

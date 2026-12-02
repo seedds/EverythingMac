@@ -34,10 +34,10 @@ pub struct PersistentStorage {
     /// Paths to include even when they fall under an ignored directory.
     pub include_paths: Vec<PathBuf>,
     /// Root index of the slab
-    pub slab_root: SlabIndex,
-    pub slab: ThinSlab<SlabNode>,
+    pub(crate) slab_root: SlabIndex,
+    pub(crate) slab: ThinSlab<SlabNode>,
     #[serde(deserialize_with = "names::decode_name_index")]
-    pub name_index: BTreeMap<Box<str>, SortedSlabIndices>,
+    pub(crate) name_index: BTreeMap<Box<str>, SortedSlabIndices>,
     /// The number of rescans emitted before this snapshot.
     pub rescan_count: u64,
 }
@@ -162,6 +162,41 @@ pub fn read_cache_with_format(path: &Path) -> Result<(PersistentStorage, bool)> 
 }
 
 impl PersistentStorage {
+    pub fn len(&self) -> usize {
+        self.slab.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slab.is_empty()
+    }
+
+    /// The item's filename, tied to the storage that owns its text.
+    pub fn name(&self, index: SlabIndex) -> Option<&str> {
+        self.slab.get(index).map(|node| node.name())
+    }
+
+    pub fn metadata(&self, index: SlabIndex) -> Option<crate::SlabNodeMetadataCompact> {
+        self.slab.get(index).map(|node| node.metadata)
+    }
+
+    pub fn set_metadata(
+        &mut self,
+        index: SlabIndex,
+        metadata: crate::SlabNodeMetadataCompact,
+    ) -> bool {
+        let Some(node) = self.slab.get_mut(index) else {
+            return false;
+        };
+        node.metadata = metadata;
+        true
+    }
+
+    pub fn iter_metadata(
+        &self,
+    ) -> impl Iterator<Item = (SlabIndex, crate::SlabNodeMetadataCompact)> + '_ {
+        self.slab.iter().map(|(id, node)| (id, node.metadata))
+    }
+
     /// Checks that the items form one tree under the root and that the name index
     /// lists each item once under its own name. A damaged index is then rejected
     /// here, instead of panicking or looping when it is searched or updated.
@@ -208,10 +243,10 @@ impl PersistentStorage {
                 let node = slab.get(index).with_context(|| {
                     format!("the name index lists missing item {}", index.get())
                 })?;
-                // Each item points at its name's key; comparing addresses reads
-                // no name an item might point at after a damaged decode.
+                // Each item stores the raw address and length of its name's key;
+                // comparing them directly never forms a `&str` from an unowned pointer.
                 ensure!(
-                    node.name().as_ptr() == name.as_ptr() && node.name().len() == name.len(),
+                    node.raw_name() == (name.as_ptr(), name.len()),
                     "item {} is indexed under another name",
                     index.get()
                 );
@@ -298,7 +333,7 @@ mod tests {
         fs::write(temp.path().join("kept.txt"), "data").unwrap();
         let path = temp.path().join("legacy.db");
         SearchCache::walk_fs(temp.path())
-            .flush_to_file(&path)
+            .flush_snapshot_to_file(&path)
             .unwrap();
         let current = read_cache_from_file(&path).unwrap();
         let old = LegacyStorage {
@@ -330,7 +365,7 @@ mod tests {
         fs::write(temp.path().join("kept.txt"), "data").unwrap();
         let path = temp.path().join("v8.db");
         SearchCache::walk_fs(temp.path())
-            .flush_to_file(&path)
+            .flush_snapshot_to_file(&path)
             .unwrap();
         let current = read_cache_from_file(&path).unwrap();
         assert!(current.event_history.is_some());
@@ -382,7 +417,7 @@ mod tests {
     fn snapshot_storage(temp: &Path) -> PersistentStorage {
         fs::write(temp.join("kept.txt"), "data").unwrap();
         let path = temp.join("source.db");
-        SearchCache::walk_fs(temp).flush_to_file(&path).unwrap();
+        SearchCache::walk_fs(temp).flush_snapshot_to_file(&path).unwrap();
         read_cache_from_file(&path).unwrap()
     }
 
@@ -439,10 +474,11 @@ mod tests {
         let owned = temp.path().join("owned.db");
         let cache = SearchCache::walk_fs(temp.path());
         cache.flush_snapshot_to_file(&borrowed).unwrap();
-        cache.flush_to_file(&owned).unwrap();
+        let storage = read_cache_from_file(&borrowed).unwrap();
+        write_cache_to_file(&owned, &storage).unwrap();
         let decode = |path: &Path| zstd::decode_all(File::open(path).unwrap()).unwrap();
         assert_eq!(decode(&borrowed), decode(&owned));
-        assert!(read_cache_from_file(&borrowed).is_ok());
+        assert!(read_cache_from_file(&owned).is_ok());
     }
 
     #[test]

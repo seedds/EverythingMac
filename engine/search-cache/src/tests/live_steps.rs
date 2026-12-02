@@ -264,3 +264,64 @@ fn items_at_the_path_of_another_are_indexed() {
     assert!(cache.handle_fs_events(removed).unwrap());
     cache.assert_whole();
 }
+
+#[test]
+fn replacing_names_only_file_with_empty_dir_signals_structural_change() {
+    let tmp = TempDir::new("file_to_empty_dir").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("replace");
+    fs::write(&target, b"hello").unwrap();
+    let mut cache = SearchCache::walk_fs(&root);
+
+    let id = cache.node_index_for_path(&target).unwrap();
+    assert!(cache.file_nodes[id].metadata.is_none());
+    assert_eq!(cache.search("file:replace").unwrap(), vec![id]);
+    assert!(cache.search("folder:replace").unwrap().is_empty());
+
+    // Replace the names-only regular file with an empty directory.
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    let ev = events(
+        &mut cache,
+        &[(&target, EventFlag::ItemCreated | EventFlag::ItemIsDir)],
+    );
+    assert!(
+        cache.handle_fs_events(ev).unwrap(),
+        "file -> empty dir must signal structural change"
+    );
+    assert!(cache.search("file:replace").unwrap().is_empty());
+    assert_eq!(cache.search("folder:replace").unwrap(), vec![id]);
+
+    // Reverse: empty directory -> file also signals structural change.
+    fs::remove_dir(&target).unwrap();
+    fs::write(&target, b"back").unwrap();
+    let ev = events(
+        &mut cache,
+        &[(&target, EventFlag::ItemCreated | EventFlag::ItemIsFile)],
+    );
+    assert!(
+        cache.handle_fs_events(ev).unwrap(),
+        "empty dir -> file must signal structural change"
+    );
+    assert_eq!(cache.search("file:replace").unwrap(), vec![id]);
+    assert!(cache.search("folder:replace").unwrap().is_empty());
+}
+
+#[test]
+fn rescanning_unchanged_names_only_symlink_is_not_structural() {
+    let tmp = TempDir::new("names_only_symlink").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dest = root.join("dest.txt");
+    let link = root.join("link.txt");
+    fs::write(&dest, b"x").unwrap();
+    std::os::unix::fs::symlink(&dest, &link).unwrap();
+    let mut cache = SearchCache::walk_fs(&root);
+
+    let id = cache.node_index_for_path(&link).unwrap();
+    assert!(cache.file_nodes[id].metadata.is_none());
+    let ev = events(&mut cache, &[(&link, EventFlag::ItemCreated)]);
+    assert!(
+        !cache.handle_fs_events(ev).unwrap(),
+        "discovering symlink metadata for an unchanged non-dir item must not trigger structural refresh"
+    );
+}

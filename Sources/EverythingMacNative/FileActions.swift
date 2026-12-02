@@ -90,9 +90,19 @@ final class FileActions {
     preview.navigate = { [weak model] in model?.tableAction?($0) }
   }
   func perform(_ action: String, paths explicitPaths: [String]? = nil) {
+    perform(action, paths: explicitPaths, confirmed: false)
+  }
+  private func perform(_ action: String, paths explicitPaths: [String]?, confirmed: Bool) {
     guard let model = model else { return }
     pendingAction = nil
     if model.error == "Selection is loading; try again." { model.error = nil }
+    // Closing an already-visible Quick Look panel needs no path resolution.
+    if action == "preview", explicitPaths == nil,
+      QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared()?.isVisible == true
+    {
+      QLPreviewPanel.shared()?.orderOut(nil)
+      return
+    }
     // Every action (double-click, Space, F2, F8, F9, copy) waits for a click's
     // queued selection instead of failing while the engine is busy.
     if explicitPaths == nil, model.selectionLoading {
@@ -116,17 +126,60 @@ final class FileActions {
       return
     }
     guard let paths = explicitPaths else {
+      guard model.selectionCount > 0 else { return }
+      // F2 only renames a single selection; skip resolving multi-selections.
+      if action == "rename", model.selectionCount != 1 { return }
       // F9 needs only the first selected path, already retained by the UI.
       // Resolving row positions again races with live index/search updates and
       // needlessly expands large selections just to open one terminal window.
-      if action == "terminal", model.selectionCount > 0, let path = model.selectedPaths.first {
-        perform(action, paths: [path])
+      if action == "terminal", let path = model.selectedPaths.first {
+        perform(action, paths: [path], confirmed: false)
         return
       }
-      let limit = action == "preview" ? PreviewController.limit : 0
-      // Trashing a folder trashes what it holds, so the Trash gets top-level items.
-      model.resolveSelection(limit: limit, topLevel: action == "trash") { [weak self] paths in
-        self?.perform(action, paths: paths)
+      // Ask for confirmation on large Open before materializing all paths.
+      if action == "open", model.selectionCount > Self.confirmationThreshold {
+        let selection = model.selectionEpoch
+        let index = model.indexEpoch
+        let generation = model.generation
+        guard confirmLarge(action, model.selectionCount) else { return }
+        guard !model.closed, model.selectionEpoch == selection,
+          model.indexEpoch == index, model.generation == generation else { return }
+        model.resolveSelection(limit: 0) { [weak self] paths in
+          self?.perform(action, paths: paths, confirmed: true)
+        }
+        return
+      }
+      // Trashing a folder trashes what it holds, so check the top-level count
+      // in Rust before materializing all paths for a large Trash prompt.
+      if action == "trash" {
+        let selection = model.selectionEpoch
+        let index = model.indexEpoch
+        let generation = model.generation
+        model.resolveTopSelection(limit: Self.confirmationThreshold) { [weak self, weak model] paths, count in
+          guard let self = self, let model = model, !model.closed,
+            model.selectionEpoch == selection, model.indexEpoch == index,
+            model.generation == generation else { return }
+          if let paths {
+            self.perform(action, paths: paths, confirmed: true)
+            return
+          }
+          guard count > 0, self.confirmLarge(action, count) else { return }
+          guard !model.closed, model.selectionEpoch == selection,
+            model.indexEpoch == index, model.generation == generation else { return }
+          model.resolveSelection(limit: 0, topLevel: true) { [weak self] paths in
+            self?.perform(action, paths: paths, confirmed: true)
+          }
+        }
+        return
+      }
+      let limit: Int
+      switch action {
+      case "commander", "rename": limit = 1
+      case "preview": limit = PreviewController.limit
+      default: limit = 0
+      }
+      model.resolveSelection(limit: limit) { [weak self] paths in
+        self?.perform(action, paths: paths, confirmed: false)
       }
       return
     }
@@ -134,8 +187,8 @@ final class FileActions {
     // URLs are built only for actions that need them.
     switch action {
     case "open":
-      guard paths.count <= Self.confirmationThreshold || confirmLarge(action, paths.count)
-      else { return }
+      guard confirmed || paths.count <= Self.confirmationThreshold
+        || confirmLarge(action, paths.count) else { return }
       for url in paths.map(fileURL) where !NSWorkspace.shared.open(url) {
         model.error = "Could not open \(url.path). It may have moved."
       }
@@ -158,8 +211,8 @@ final class FileActions {
         forType: .string)
     case "rename": rename(paths)
     case "trash":
-      guard paths.count <= Self.confirmationThreshold || confirmLarge(action, paths.count)
-      else { return }
+      guard confirmed || paths.count <= Self.confirmationThreshold
+        || confirmLarge(action, paths.count) else { return }
       let trashItem = self.trashItem
       runRemoving {
         // One failure must not leave the rest of the selection behind.

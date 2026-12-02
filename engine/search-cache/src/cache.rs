@@ -26,7 +26,7 @@ use std::{
 };
 use tracing::{debug, info, warn};
 use typed_num::Num;
-use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick};
+use unicode_normalization::UnicodeNormalization;
 
 /// A flag that is never set
 static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -65,6 +65,11 @@ pub struct SearchCache {
     /// Per-slot counters bumped when a node is removed; in memory only.
     pub(crate) slot_generations: Vec<u32>,
     instance: u64,
+    /// Structural ancestors above the configured monitor root (`file_nodes.path()`).
+    /// Retained in `file_nodes` and `name_index` for path reconstruction, multi-segment
+    /// path queries, and snapshot validation, but excluded from user-facing results,
+    /// counts, and selection. Empty when the monitor root is `/`.
+    strict_ancestors: Vec<SlabIndex>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -97,34 +102,6 @@ impl SearchOutcome {
 
     fn is_cancelled(&self) -> bool {
         self.nodes.is_none()
-    }
-
-    fn merge(self, other: Self) -> Self {
-        let SearchOutcome {
-            nodes: primary_nodes,
-            highlights: primary_highlights,
-        } = self;
-        let SearchOutcome {
-            nodes: secondary_nodes,
-            highlights: secondary_highlights,
-        } = other;
-
-        let (Some(primary_nodes), Some(secondary_nodes)) = (primary_nodes, secondary_nodes) else {
-            return Self::cancelled();
-        };
-
-        let mut seen = NodeSet::default();
-        let merged_nodes = primary_nodes
-            .into_iter()
-            .chain(secondary_nodes)
-            .filter(|&index| seen.insert(index))
-            .collect();
-        let merged_highlights =
-            Self::merge_preserve_order(primary_highlights, secondary_highlights);
-        Self {
-            nodes: Some(merged_nodes),
-            highlights: merged_highlights,
-        }
     }
 
     fn merge_preserve_order<T>(lhs: Vec<T>, rhs: Vec<T>) -> Vec<T>
@@ -249,9 +226,26 @@ impl SearchCache {
         cache
     }
 
-    /// Get the total number of files and directories in the cache.
+    /// Get the total number of in-scope files and directories in the cache.
     pub fn get_total_files(&self) -> usize {
-        self.file_nodes.len()
+        self.file_nodes
+            .len()
+            .saturating_sub(self.strict_ancestors.len())
+    }
+
+    /// Whether `index` is a live node at or under the configured monitor root.
+    pub fn is_in_scope(&self, index: SlabIndex) -> bool {
+        self.file_nodes.get(index).is_some() && !self.is_strict_ancestor(index)
+    }
+
+    pub(crate) fn is_strict_ancestor(&self, index: SlabIndex) -> bool {
+        !self.strict_ancestors.is_empty() && self.strict_ancestors.contains(&index)
+    }
+
+    fn exclude_strict_ancestors(&self, nodes: &mut Vec<SlabIndex>) {
+        if !self.strict_ancestors.is_empty() {
+            nodes.retain(|index| !self.strict_ancestors.contains(index));
+        }
     }
 
     pub fn walk_fs_with_ignore(path: &Path, ignore_paths: &[PathBuf]) -> Self {
@@ -344,6 +338,7 @@ impl SearchCache {
         cancel: &'static AtomicBool,
     ) -> Self {
         name_index.refresh_splits();
+        let strict_ancestors = compute_strict_ancestors(&slab);
         Self {
             file_nodes: slab,
             last_event_id,
@@ -356,6 +351,7 @@ impl SearchCache {
             slot_generations: Vec::new(),
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             sort_indexes: Default::default(),
+            strict_ancestors,
         }
     }
 
@@ -385,6 +381,7 @@ impl SearchCache {
             slot_generations: Vec::new(),
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             sort_indexes: Default::default(),
+            strict_ancestors: Vec::new(),
         }
     }
 
@@ -393,7 +390,9 @@ impl SearchCache {
     }
 
     pub fn search_empty(&self, cancellation_token: CancellationToken) -> Option<Vec<SlabIndex>> {
-        self.name_index.all_indices(cancellation_token)
+        let mut nodes = self.name_index.all_indices(cancellation_token)?;
+        self.exclude_strict_ancestors(&mut nodes);
+        Some(nodes)
     }
 
     #[cfg(test)]
@@ -473,33 +472,17 @@ impl SearchCache {
         cancellation_token: CancellationToken,
         transform: impl Fn(Expr) -> Expr + Copy,
     ) -> Result<SearchOutcome> {
-        let primary = self.search_with_query_line_transform_base(
+        let mut outcome = self.search_with_query_line_transform_base(
             line,
             base,
             options,
             cancellation_token,
             transform,
         )?;
-        // Cancellation must short-circuit and propagate as `nodes: None`.
-        // Running a secondary normalization pass after cancellation would be wasted work.
-        if primary.is_cancelled() {
-            return Ok(SearchOutcome::cancelled());
+        if let Some(nodes) = &mut outcome.nodes {
+            self.exclude_strict_ancestors(nodes);
         }
-
-        // Best-effort APFS workaround: run primary query first, then optionally
-        // run one alternate normalization form when the input is normalization-sensitive.
-        let Some(alt_line) = self.alternate_normalization_query(line) else {
-            return Ok(primary);
-        };
-
-        let secondary = self.search_with_query_line_transform_base(
-            &alt_line,
-            base,
-            options,
-            cancellation_token,
-            transform,
-        )?;
-        Ok(primary.merge(secondary))
+        Ok(outcome)
     }
 
     fn search_directory_scope(
@@ -572,44 +555,13 @@ impl SearchCache {
         let parsed = parse_query(line).map_err(|err| anyhow!("Failed to parse query: {err}"))?;
         let expanded = expand_query_home_dirs(parsed);
         let mut unquoted = strip_query_quotes(expanded);
-        let highlights = derive_highlight_terms(&unquoted.expr);
+        let highlights = expand_highlight_normalizations(derive_highlight_terms(&unquoted.expr));
         unquoted.expr = transform(unquoted.expr);
         let optimized = optimize_query(unquoted);
         let search_time = Instant::now();
         let result = self.evaluate_expr(&optimized.expr, base, options, cancellation_token);
         debug!("Search time: {:?}", search_time.elapsed());
         result.map(|nodes| SearchOutcome { nodes, highlights })
-    }
-
-    // Why this exists:
-    // - APFS may surface path segments in either NFC or NFD (unlike HFS+ forcing NFD).
-    // - Our matcher is byte-oriented, so canonically equivalent Unicode forms
-    //   can miss each other without an alternate query form.
-    //
-    // Performance:
-    // - `is_nfd_quick` / `is_nfc_quick` are cheap probes.
-    // - If both are `Yes`, query is normalization-inert, so we skip the second pass.
-    //
-    // Limitations (by design):
-    // - This is a low-overhead workaround, not a fully normalization-aware index.
-    // - We only generate one alternate query line.
-    // - A filename that mixes NFC/NFD within the same segment can still be a miss,
-    //   depending on which form the matcher ultimately compares against.
-    fn alternate_normalization_query(&self, line: &str) -> Option<String> {
-        let nfd_quick = is_nfd_quick(line.chars());
-        let nfc_quick = is_nfc_quick(line.chars());
-        let nfd_yes = matches!(nfd_quick, IsNormalized::Yes);
-        let nfc_yes = matches!(nfc_quick, IsNormalized::Yes);
-        if nfd_yes && nfc_yes {
-            return None;
-        }
-
-        let alt = if nfd_yes {
-            line.nfc().collect::<String>()
-        } else {
-            line.nfd().collect::<String>()
-        };
-        (alt != line).then_some(alt)
     }
 
     /// Get the path of the node in the slab.
@@ -625,6 +577,7 @@ impl SearchCache {
     /// Locate the slab index for an absolute path when it belongs to the watch root.
     pub fn node_index_for_path(&self, path: &Path) -> Option<SlabIndex> {
         self.node_index_for_path_with_case(path, false)
+            .filter(|&index| !self.is_strict_ancestor(index))
     }
 
     pub(crate) fn node_index_for_path_with_case(
@@ -826,6 +779,8 @@ impl SearchCache {
         let ScanOutcome::Walked { path: walked, .. } = &scanned.outcome else {
             self.apply_fs_events(ScannedEvents {
                 paths: vec![scanned],
+                attributes: vec![],
+                root_rescan: false,
                 max_event_id: None,
             });
             return None;
@@ -833,6 +788,8 @@ impl SearchCache {
         let walked = walked.clone();
         self.apply_fs_events(ScannedEvents {
             paths: vec![scanned],
+            attributes: vec![],
+            root_rescan: false,
             max_event_id: None,
         });
         self.find_exact_path(&walked)
@@ -983,10 +940,16 @@ impl SearchCache {
     /// Writes a snapshot directly from the cache, without copying the slab or the
     /// name index.
     pub fn flush_snapshot_to_file(&self, cache_path: &Path) -> Result<()> {
+        self.flush_snapshot_to_file_at(cache_path, self.last_event_id)
+    }
+
+    /// Like `flush_snapshot_to_file`, recording `last_event_id` as the durable
+    /// replay cursor (used to stay behind stalled event work).
+    pub fn flush_snapshot_to_file_at(&self, cache_path: &Path, last_event_id: u64) -> Result<()> {
         let storage = PersistentStorageRef {
             version: Num,
             exclusion_patterns: self.exclusion_patterns(),
-            last_event_id: self.last_event_id,
+            last_event_id,
             event_history: self.event_history,
             path: self.file_nodes.path(),
             ignore_paths: self.file_nodes.ignore_paths(),
@@ -997,38 +960,6 @@ impl SearchCache {
             rescan_count: self.rescan_count,
         };
         write_cache_to_file(cache_path, &storage).context("Write cache to file failed.")
-    }
-
-    pub fn flush_to_file(self, cache_path: &Path) -> Result<()> {
-        let Self {
-            file_nodes,
-            last_event_id,
-            event_history,
-            rescan_count,
-            name_index,
-            stop: _,
-            ..
-        } = self;
-        let exclusion_patterns = file_nodes.exclusions.patterns().to_vec();
-        let (path, ignore_paths, include_paths, slab_root, slab) = file_nodes.into_parts();
-        let name_index = name_index.into_persistent();
-        write_cache_to_file(
-            cache_path,
-            &PersistentStorage {
-                version: Num,
-                exclusion_patterns,
-                path,
-                ignore_paths,
-                include_paths,
-                slab_root,
-                slab,
-                name_index,
-                last_event_id,
-                event_history,
-                rescan_count,
-            },
-        )
-        .context("Write cache to file failed.")
     }
 
     pub(crate) fn update_last_event_id(&mut self, event_id: u64) {
@@ -1067,27 +998,21 @@ impl SearchCache {
         std::mem::take(&mut self.metadata_loaded)
     }
 
-    /// Stores fresh metadata for an indexed item whose event reports only attribute
-    /// changes. Returns false when the path must be scanned instead: the item is
-    /// missing from the index or the disk, or its type changed.
-    fn update_metadata_in_place(&mut self, path: &Path, kind: NodeFileType) -> bool {
-        let Some(index) = self.node_index_for_path(path) else {
-            return false;
-        };
-        let Ok(metadata) = path.symlink_metadata() else {
-            return false;
-        };
-        let metadata = SlabNodeMetadataCompact::some(metadata.into());
-        let node = &mut self.file_nodes[index];
-        if metadata.file_type_hint() != kind || node.file_type_hint() != kind {
-            return false;
+    /// Plans an in-place attribute read for an indexed item without touching the
+    /// filesystem. Returns `None` when the item is missing or its indexed type does
+    /// not match `kind` (requiring a structural scan, or a rescan for the root).
+    fn plan_attribute_read(&self, path: &Path, kind: NodeFileType) -> Option<AttributeScan> {
+        let index = self.node_index_for_path(path)?;
+        if self.file_nodes[index].file_type_hint() != kind {
+            return None;
         }
-        if node.metadata != metadata {
-            node.metadata = metadata;
-            self.sort_indexes.metadata_changed(index, false);
-            self.metadata_changed = true;
-        }
-        true
+        let identity = self.node_identity(index)?;
+        Some(AttributeScan {
+            identity,
+            path: path.to_path_buf(),
+            kind,
+            is_root: path == self.file_nodes.path(),
+        })
     }
 
     pub fn rescan_count(&self) -> u64 {
@@ -1228,20 +1153,25 @@ impl SearchCache {
         let stop = self.stop;
         let scan = self.plan_fs_events(events)?;
         // Stopping leaves the batch unapplied, to be replayed from FSEvents.
-        Ok(scan
-            .scan(move || stop.load(Ordering::Relaxed))
-            .is_some_and(|scanned| self.apply_fs_events(scanned)))
+        let Some(scanned) = scan.scan(move || stop.load(Ordering::Relaxed)) else {
+            return Ok(false);
+        };
+        if scanned.needs_rescan() {
+            self.rescan_count = self.rescan_count.saturating_add(1);
+            return Err(HandleFSEError::Rescan);
+        }
+        Ok(self.apply_fs_events(scanned))
     }
 
-    /// Handles a batch of events up to reading changed paths from disk: reports when
-    /// a full rescan is needed and updates attributes in place. The returned scan
-    /// needs no access to the cache, so it can run while searches continue; pass its
-    /// result to `apply_fs_events`.
+    /// Handles a batch of events without filesystem I/O: reports when a full rescan
+    /// is needed and separates structural folder walks from in-place attribute reads.
+    /// The returned scan needs no access to the cache, so it can run off-lock while
+    /// searches continue; pass its result to `apply_fs_events` or `apply_changes`.
     pub fn plan_fs_events(&mut self, events: Vec<FsEvent>) -> Result<EventScan, HandleFSEError> {
         let max_event_id = events.iter().map(|e| e.id).max();
         let root = self.file_nodes.path().to_path_buf();
         // If rescan needed, early exit. Attribute changes of the root itself, such as
-        // a touch or a Finder tag, are applied in place below instead.
+        // a touch or a Finder tag, are read in place off-lock below instead.
         let mut dropped = false;
         if events.iter().any(|event| {
             if event.flag.contains(EventFlag::HistoryDone) {
@@ -1266,44 +1196,111 @@ impl SearchCache {
         if dropped {
             return Err(HandleFSEError::Dropped);
         }
-        // Attribute-only changes update indexed items in place: IDs stay valid and a
-        // folder's subtree is not walked again. File-level events report changed
-        // children separately, so these events never stand in for descendants.
+        // Attribute-only changes read fresh metadata off-lock and update indexed items
+        // in place: IDs stay valid and a folder's subtree is not walked again.
         let mut root_not_updated = false;
-        let events: Vec<FsEvent> = events
-            .into_iter()
-            .filter(|event| {
-                let Some(kind) = in_place_kind(event.flag) else {
-                    return true;
-                };
-                if self.update_metadata_in_place(&event.path, kind) {
-                    return false;
+        let mut attr_by_path: hashbrown::HashMap<PathBuf, Option<AttributeScan>> =
+            hashbrown::HashMap::new();
+        let mut structural_events = Vec::new();
+        for event in events {
+            let Some(kind) = in_place_kind(event.flag) else {
+                structural_events.push(event);
+                continue;
+            };
+            if let Some(planned) = self.plan_attribute_read(&event.path, kind) {
+                match attr_by_path.entry(event.path.clone()) {
+                    hashbrown::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Some(planned));
+                    }
+                    hashbrown::hash_map::Entry::Occupied(mut slot) => {
+                        if let Some(existing) = slot.get()
+                            && existing.kind != kind
+                        {
+                            // Conflicting types for the same path in one batch:
+                            // fall back to a structural scan (or rescan for root).
+                            slot.insert(None);
+                            if event.path == root {
+                                root_not_updated = true;
+                            } else {
+                                structural_events.push(event);
+                            }
+                        }
+                    }
                 }
+            } else {
                 // Walking the root again would read everything; rescan instead.
                 root_not_updated |= event.path == root;
-                true
-            })
-            .collect();
+                structural_events.push(event);
+            }
+        }
         if root_not_updated {
             warn!("Root attribute event not applied in place");
             self.rescan_count = self.rescan_count.saturating_add(1);
             return Err(HandleFSEError::Rescan);
         }
+        let paths = scan_paths(structural_events);
+        let attributes = attr_by_path
+            .into_values()
+            .flatten()
+            .filter(|attr| !paths.iter().any(|p| attr.path.starts_with(p)))
+            .collect();
         Ok(EventScan {
-            paths: scan_paths(events),
+            paths,
+            attributes,
             max_event_id,
             config: self.scan_config(),
         })
     }
 
-    /// Reads `paths` from disk again, such as those of a walk that was given up;
-    /// applying the result records no event position.
-    pub fn walk_again(&self, paths: Vec<PathBuf>) -> EventScan {
-        EventScan {
-            paths: topmost_paths(paths),
+    /// Reads `paths` and `attribute_paths` from disk again, such as those of a walk
+    /// that was set aside; applying the result records no event position. Attribute
+    /// retries stay attribute-only rather than turning into recursive folder walks.
+    pub fn walk_again(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        attribute_paths: Vec<(PathBuf, NodeFileType)>,
+    ) -> Result<EventScan, HandleFSEError> {
+        let root = self.file_nodes.path().to_path_buf();
+        let mut attr_by_path: hashbrown::HashMap<PathBuf, Option<AttributeScan>> =
+            hashbrown::HashMap::new();
+        for (path, kind) in attribute_paths {
+            if let Some(planned) = self.plan_attribute_read(&path, kind) {
+                match attr_by_path.entry(path.clone()) {
+                    hashbrown::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Some(planned));
+                    }
+                    hashbrown::hash_map::Entry::Occupied(mut slot) => {
+                        if let Some(existing) = slot.get()
+                            && existing.kind != kind
+                        {
+                            slot.insert(None);
+                            if path == root {
+                                self.rescan_count = self.rescan_count.saturating_add(1);
+                                return Err(HandleFSEError::Rescan);
+                            }
+                            paths.push(path);
+                        }
+                    }
+                }
+            } else if path == root {
+                self.rescan_count = self.rescan_count.saturating_add(1);
+                return Err(HandleFSEError::Rescan);
+            } else {
+                paths.push(path);
+            }
+        }
+        let paths = topmost_paths(paths);
+        let attributes = attr_by_path
+            .into_values()
+            .flatten()
+            .filter(|attr| !paths.iter().any(|p| attr.path.starts_with(p)))
+            .collect();
+        Ok(EventScan {
+            paths,
+            attributes,
             max_event_id: None,
             config: self.scan_config(),
-        }
+        })
     }
 
     /// Applies what an `EventScan` read from disk. Returns whether indexed items changed.
@@ -1330,10 +1327,19 @@ impl SearchCache {
     }
 }
 
+/// An indexed item whose attribute-only FSEvent will be read from disk off-lock.
+struct AttributeScan {
+    identity: NodeIdentity,
+    path: PathBuf,
+    kind: NodeFileType,
+    is_root: bool,
+}
+
 /// The paths a batch of events must read again from disk, with the settings their
 /// walks need; see `SearchCache::plan_fs_events`.
 pub struct EventScan {
     paths: Vec<PathBuf>,
+    attributes: Vec<AttributeScan>,
     max_event_id: Option<u64>,
     config: ScanConfig,
 }
@@ -1341,11 +1347,29 @@ pub struct EventScan {
 impl EventScan {
     /// Whether nothing needs to be read from disk.
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.paths.is_empty() && self.attributes.is_empty()
     }
 
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
+    }
+
+    /// Attribute-only targets in this scan, kept separate so retries never turn a
+    /// directory attribute event into a recursive subtree walk.
+    pub fn attribute_retries(&self) -> Vec<(PathBuf, NodeFileType)> {
+        self.attributes
+            .iter()
+            .map(|attr| (attr.path.clone(), attr.kind))
+            .collect()
+    }
+
+    /// Every path this scan will touch (both structural walks and attribute reads).
+    pub fn all_paths(&self) -> Vec<PathBuf> {
+        self.paths
+            .iter()
+            .cloned()
+            .chain(self.attributes.iter().map(|attr| attr.path.clone()))
+            .collect()
     }
 
     /// Uses `volumes` instead of the mount table.
@@ -1354,20 +1378,45 @@ impl EventScan {
         self
     }
 
-    /// Reads the paths from disk. Returns `None` if `cancel` returned true.
+    /// Reads the paths and attribute updates from disk. Returns `None` if `cancel`
+    /// returned true.
     pub fn scan(mut self, cancel: impl Fn() -> bool + Send + Sync) -> Option<ScannedEvents> {
-        if !self.paths.is_empty() && self.config.volumes.is_none() {
-            self.config.volumes = Some(crate::other_volumes(
-                &self.config.root,
-                &self.config.includes,
-            ));
-        }
         let mut paths = Vec::with_capacity(self.paths.len());
-        for path in self.paths {
-            paths.push(self.config.scan(path, &cancel)?);
+        let mut attributes = Vec::with_capacity(self.attributes.len());
+        let mut root_rescan = false;
+        let ensure_volumes = |config: &mut ScanConfig| {
+            if config.volumes.is_none() {
+                config.volumes = Some(crate::other_volumes(&config.root, &config.includes));
+            }
+        };
+        for attr in self.attributes {
+            if cancel() {
+                return None;
+            }
+            if let Ok(meta) = attr.path.symlink_metadata() {
+                let compact = SlabNodeMetadataCompact::some(meta.into());
+                if compact.file_type_hint() == attr.kind {
+                    attributes.push((attr.identity, compact));
+                    continue;
+                }
+            }
+            if attr.is_root {
+                root_rescan = true;
+            } else {
+                ensure_volumes(&mut self.config);
+                paths.push(self.config.scan(attr.path, &cancel)?);
+            }
+        }
+        if !self.paths.is_empty() {
+            ensure_volumes(&mut self.config);
+            for path in self.paths {
+                paths.push(self.config.scan(path, &cancel)?);
+            }
         }
         Some(ScannedEvents {
             paths,
+            attributes,
+            root_rescan,
             max_event_id: self.max_event_id,
         })
     }
@@ -1376,7 +1425,16 @@ impl EventScan {
 /// What an `EventScan` found on disk, for `SearchCache::apply_fs_events`.
 pub struct ScannedEvents {
     pub(crate) paths: Vec<ScannedPath>,
+    pub(crate) attributes: Vec<(NodeIdentity, SlabNodeMetadataCompact)>,
+    pub(crate) root_rescan: bool,
     pub(crate) max_event_id: Option<u64>,
+}
+
+impl ScannedEvents {
+    /// Whether an in-place root attribute read could not be applied and requires a rescan.
+    pub fn needs_rescan(&self) -> bool {
+        self.root_rescan
+    }
 }
 
 struct ScanConfig {
@@ -1578,6 +1636,57 @@ fn path_segment_matches(name: &str, segment: &OsStr, case_insensitive: bool) -> 
     } else {
         name.nfc().eq(segment.nfc())
     }
+}
+
+/// Returns the slab indices of strict ancestors above `file_nodes.path()`
+/// (excluding the configured root itself). Empty when the monitor root is `/`.
+fn compute_strict_ancestors(file_nodes: &FileNodes) -> Vec<SlabIndex> {
+    if file_nodes.is_empty() || file_nodes.path() == Path::new("/") {
+        return Vec::new();
+    }
+    let Ok(rel) = file_nodes.path().strip_prefix("/") else {
+        return Vec::new();
+    };
+    let mut current = file_nodes.root();
+    let mut ancestors = Vec::new();
+    for segment in rel {
+        let Some(children) = file_nodes.get(current).map(|node| &node.children) else {
+            return Vec::new();
+        };
+        let next = segment
+            .to_str()
+            .and_then(|name| {
+                children
+                    .binary_search_by(|&child| file_nodes[child].name().cmp(name))
+                    .ok()
+                    .map(|pos| children[pos])
+            })
+            .or_else(|| {
+                children
+                    .iter()
+                    .copied()
+                    .find(|&child| path_segment_matches(file_nodes[child].name(), segment, false))
+            });
+        let Some(next) = next else {
+            return Vec::new();
+        };
+        ancestors.push(current);
+        current = next;
+    }
+    ancestors
+}
+
+fn expand_highlight_normalizations(terms: Vec<String>) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(terms.len());
+    let mut seen = HashSet::with_capacity(terms.len());
+    for term in terms {
+        for variant in crate::segment::normalization_variants(&term) {
+            if seen.insert(variant.clone()) {
+                expanded.push(variant);
+            }
+        }
+    }
+    expanded
 }
 
 /// Compute the minimal set of paths that must be rescanned for a batch of FsEvents.
@@ -3719,68 +3828,37 @@ mod tests {
     }
 
     #[test]
-    fn alternate_normalization_query_ascii_returns_none() {
-        let temp_dir = TempDir::new("alternate_normalization_query_ascii_returns_none").unwrap();
-        let cache = SearchCache::walk_fs(temp_dir.path());
-
+    fn normalization_variants_ascii_and_inert_return_single() {
         assert_eq!(
-            cache.alternate_normalization_query("office/report.txt"),
-            None
+            crate::segment::normalization_variants("office/report.txt"),
+            vec!["office/report.txt"]
         );
-    }
-
-    #[test]
-    fn alternate_normalization_query_normalization_inert_unicode_returns_none() {
-        let temp_dir =
-            TempDir::new("alternate_normalization_query_normalization_inert_unicode_returns_none")
-                .unwrap();
-        let cache = SearchCache::walk_fs(temp_dir.path());
-
         // CJK characters are normalization-inert in this context.
-        assert_eq!(cache.alternate_normalization_query("文件/项目"), None);
-    }
-
-    #[test]
-    fn alternate_normalization_query_nfc_input_returns_nfd_variant() {
-        let temp_dir =
-            TempDir::new("alternate_normalization_query_nfc_input_returns_nfd_variant").unwrap();
-        let cache = SearchCache::walk_fs(temp_dir.path());
-
-        let nfc = "B\u{00FC}ro/rechnung.txt";
-        let nfd = "Bu\u{0308}ro/rechnung.txt";
         assert_eq!(
-            cache.alternate_normalization_query(nfc),
-            Some(nfd.to_string())
+            crate::segment::normalization_variants("文件/项目"),
+            vec!["文件/项目"]
         );
     }
 
     #[test]
-    fn alternate_normalization_query_nfd_input_returns_nfc_variant() {
-        let temp_dir =
-            TempDir::new("alternate_normalization_query_nfd_input_returns_nfc_variant").unwrap();
-        let cache = SearchCache::walk_fs(temp_dir.path());
-
-        let nfd = "Bu\u{0308}ro/rechnung.txt";
-        let nfc = "B\u{00FC}ro/rechnung.txt";
+    fn normalization_variants_cover_nfc_nfd_and_noncanonical() {
+        let nfc = "B\u{00FC}ro";
+        let nfd = "Bu\u{0308}ro";
         assert_eq!(
-            cache.alternate_normalization_query(nfd),
-            Some(nfc.to_string())
+            crate::segment::normalization_variants(nfc),
+            vec![nfc.to_string(), nfd.to_string()]
         );
-    }
-
-    #[test]
-    fn alternate_normalization_query_noncanonical_combining_order_is_reordered() {
-        let temp_dir =
-            TempDir::new("alternate_normalization_query_noncanonical_combining_order_is_reordered")
-                .unwrap();
-        let cache = SearchCache::walk_fs(temp_dir.path());
+        assert_eq!(
+            crate::segment::normalization_variants(nfd),
+            vec![nfd.to_string(), nfc.to_string()]
+        );
 
         let noncanonical = "a\u{0302}\u{0323}";
+        let canonical_nfc: String = noncanonical.nfc().collect();
         let canonical_nfd = "a\u{0323}\u{0302}";
-        assert_eq!(
-            cache.alternate_normalization_query(noncanonical),
-            Some(canonical_nfd.to_string())
-        );
+        let variants = crate::segment::normalization_variants(noncanonical);
+        assert!(variants.contains(&canonical_nfc));
+        assert!(variants.contains(&canonical_nfd.to_string()));
     }
 
     #[test]
@@ -5480,5 +5558,116 @@ mod tests {
         let instance = cache.instance();
         cache.rescan();
         assert_ne!(cache.instance(), instance);
+    }
+
+    #[test]
+    fn custom_root_excludes_strict_ancestors_from_results_counts_and_lookup() {
+        let temp = TempDir::new("custom-root-scope").unwrap();
+        let nested = temp.path().canonicalize().unwrap().join("one/two/three");
+        fs::create_dir_all(&nested).unwrap();
+        let mut cache = SearchCache::walk_fs(&nested);
+
+        assert_eq!(cache.get_total_files(), 1);
+        let empty = cache.search_empty(CancellationToken::noop()).unwrap();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(cache.node_path(empty[0]).unwrap(), nested);
+        assert!(cache.node_index_for_path(&nested).is_some());
+        assert!(cache.node_index_for_path(Path::new("/")).is_none());
+        assert!(
+            cache
+                .node_index_for_path(nested.parent().unwrap())
+                .is_none()
+        );
+        assert!(cache.search("two").unwrap().is_empty());
+        assert!(cache.search("folder:two").unwrap().is_empty());
+
+        let file = nested.join("inside.txt");
+        fs::write(&file, b"ok").unwrap();
+        let cache = SearchCache::walk_fs(&nested);
+        let snapshot = temp.path().join("scoped.db");
+        cache.flush_snapshot_to_file(&snapshot).unwrap();
+        let storage = read_cache_from_file(&snapshot).unwrap();
+        let mut reopened = SearchCache::from_persistent_storage(storage, &NEVER_STOPPED);
+        assert_eq!(reopened.get_total_files(), 2);
+        let all = reopened.search_empty(CancellationToken::noop()).unwrap();
+        assert_eq!(all.len(), 2);
+        let paths: Vec<_> = all
+            .iter()
+            .map(|&id| reopened.node_path(id).unwrap())
+            .collect();
+        assert!(paths.contains(&nested));
+        assert!(paths.contains(&file));
+        assert!(!paths.contains(&PathBuf::from("/")));
+        assert!(!paths.contains(&nested.parent().unwrap().to_path_buf()));
+        assert!(reopened.search("two").unwrap().is_empty());
+        assert_eq!(
+            reopened
+                .search_query_with_options(
+                    SearchQuery {
+                        directory_query: Some("two".into()),
+                        query: Some("inside".into()),
+                    },
+                    SearchOptions::default(),
+                    CancellationToken::noop(),
+                )
+                .unwrap()
+                .nodes
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn unicode_negation_and_folder_scope_match_at_leaf() {
+        let temp = TempDir::new("unicode-negation").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let nfc_file = root.join("caf\u{00e9}.txt");
+        let plain_file = root.join("plain.txt");
+        let nfd_dir = root.join("Bu\u{0308}ro");
+        fs::create_dir(&nfd_dir).unwrap();
+        let inside_nfd = nfd_dir.join("note.txt");
+        fs::write(&nfc_file, b"a").unwrap();
+        fs::write(&plain_file, b"b").unwrap();
+        fs::write(&inside_nfd, b"c").unwrap();
+
+        let mut cache = SearchCache::walk_fs(&root);
+        let plain_id = cache.node_index_for_path(&plain_file).unwrap();
+        let cafe_id = cache.node_index_for_path(&nfc_file).unwrap();
+        let inside_id = cache.node_index_for_path(&inside_nfd).unwrap();
+
+        // Both NFC and NFD positive queries match café.txt once.
+        for q in ["caf\u{00e9}", "cafe\u{0301}"] {
+            let found = cache.search(q).unwrap();
+            assert_eq!(found, vec![cafe_id], "positive {q:?}");
+        }
+        // Both NFC and NFD negated queries exclude café.txt.
+        for q in ["!caf\u{00e9} ext:txt", "!cafe\u{0301} ext:txt"] {
+            let found = cache.search(q).unwrap();
+            assert!(!found.contains(&cafe_id), "negated {q:?} included café.txt");
+            assert!(found.contains(&plain_id), "negated {q:?} missed plain.txt");
+            assert!(found.contains(&inside_id), "negated {q:?} missed note.txt");
+        }
+        // Regex negation also excludes café.txt for both NFC and NFD patterns.
+        for q in ["!regex:caf\u{00e9} ext:txt", "!regex:cafe\u{0301} ext:txt"] {
+            let found = cache.search(q).unwrap();
+            assert!(!found.contains(&cafe_id), "negated regex {q:?}");
+            assert!(found.contains(&plain_id), "negated regex {q:?}");
+        }
+        // Folder-only negation excludes NFD folder even when queried in NFC.
+        let folders = cache
+            .search_query_with_options(
+                SearchQuery {
+                    directory_query: Some("!B\u{00fc}ro".into()),
+                    query: None,
+                },
+                SearchOptions::default(),
+                CancellationToken::noop(),
+            )
+            .unwrap()
+            .nodes
+            .unwrap();
+        let nfd_dir_id = cache.node_index_for_path(&nfd_dir).unwrap();
+        assert!(!folders.contains(&nfd_dir_id));
     }
 }

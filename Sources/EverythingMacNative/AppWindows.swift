@@ -56,7 +56,7 @@ struct SettingsContent: View {
   }
 
   var body: some View {
-    PreferencesView(prefs: model.prefs, model: model) { window?.performClose(nil) }
+    PreferencesView(prefs: model.prefs, model: model)
       .id(session)
       .background(WindowReader {
         window = $0

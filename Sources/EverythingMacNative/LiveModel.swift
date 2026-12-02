@@ -142,11 +142,12 @@ extension Model {
           self.refreshPending = true
         }
         // Rows on screen show sizes and dates updated in place without a new search.
+        // Off-screen cached pages are evicted so revisiting them fetches fresh values.
         // A hidden window keeps its index current, and updates its rows and runs
         // its search again once it is shown.
-        if reply.metadata_changed == true { self.visibleRowsStale = true }
+        if reply.metadata_changed == true { self.invalidateRowMetadata() }
         let shown = self.searchWindowShown
-        if self.visibleRowsStale && shown && !self.refreshPending {
+        if self.visibleRowsStale && shown && !self.refreshPending && !self.searching {
           self.visibleRowsStale = false
           self.refreshVisibleRows()
         }
@@ -194,6 +195,7 @@ extension Model {
   var displayDependsOnMetadata: Bool {
     ["size", "mtime", "ctime"].contains(sortKey)
       || query.range(of: Self.metadataFilter, options: .regularExpression) != nil
+      || directory.range(of: Self.metadataFilter, options: .regularExpression) != nil
   }
   static let metadataFilter =
     #"(?i)\b(size|dm|datemodified|dc|datecreated):"#
@@ -478,7 +480,7 @@ extension Model {
     let epoch = selectionEpoch
     let index = indexEpoch
     engine.perform({
-      try decode(topLevel ? cn_selection_top_paths($0) : cn_selection_paths($0, limit))
+      try decode(topLevel ? cn_selection_top_paths($0, limit) : cn_selection_paths($0, limit))
     }) { [weak self] result in
       guard let self = self, !self.closed, self.selectionEpoch == epoch,
         self.indexEpoch == index
@@ -486,6 +488,29 @@ extension Model {
       switch result {
       case .success(let reply) where reply.status == "ok":
         completion(reply.paths ?? [])
+      case .failure(let error): self.error = error.localizedDescription
+      default: self.error = "Cannot resolve the selected files. Select them again."
+      }
+    }
+  }
+  /// Resolves top-level selected paths when at most `limit` items are selected, or
+  /// returns only the top-level count when more than `limit` items are selected so
+  /// Trash can confirm before materializing every path.
+  func resolveTopSelection(
+    limit: Int, _ completion: @escaping (_ paths: [String]?, _ count: Int) -> Void
+  ) {
+    guard !selectionLoading, selectionCount > 0 else { return }
+    let epoch = selectionEpoch
+    let index = indexEpoch
+    engine.perform({
+      try decode(cn_selection_top_paths($0, limit))
+    }) { [weak self] result in
+      guard let self = self, !self.closed, self.selectionEpoch == epoch,
+        self.indexEpoch == index
+      else { return }
+      switch result {
+      case .success(let reply) where reply.status == "ok":
+        completion(reply.paths, reply.selection_count ?? reply.paths?.count ?? 0)
       case .failure(let error): self.error = error.localizedDescription
       default: self.error = "Cannot resolve the selected files. Select them again."
       }
@@ -501,9 +526,12 @@ extension Model {
     let state = currentSearchState
     historyRecordWork?.cancel()
     suppressedHistoryState = nil
-    recordRequestedState = state
-    if successfulSearchState == state { library.record(state) }
-    else { recordRequestedState = state }
+    if successfulSearchState == state {
+      recordRequestedState = nil
+      library.record(state)
+    } else {
+      recordRequestedState = state
+    }
   }
   func navigateHistory(_ delta: Int) {
     if navigationHistory.isEmpty { navigationHistory = library.recent.map(\.state) }
@@ -512,15 +540,11 @@ extension Model {
     restoreSearch(navigationHistory[historyCursor], record: false)
   }
   func enableLive() {
-    guard ready else { return }
+    guard ready, snapshotOnly, !prefs.isolated, !closed else { return }
     snapshotOnly = false
     live = true
     liveUpdatesPausedByUser = false
-    prefs.root = root
-    prefs.ignores = loadedIgnores.joined(separator: "\n")
-    prefs.includes = loadedIncludes.joined(separator: "\n")
-    prefs.patterns = loadedPatterns.joined(separator: "\n")
-    do { try prefs.save() } catch { self.error = error.localizedDescription }
+    saveLoadedScope()
     setLive()
     startTimer()
   }

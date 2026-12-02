@@ -342,10 +342,6 @@ impl NameIndex {
         &self.map
     }
 
-    pub fn into_persistent(self) -> BTreeMap<Box<str>, SortedSlabIndices> {
-        self.map
-    }
-
     /// The name index of a decoded index, whose items point at its keys.
     pub(crate) fn from_persistent(map: BTreeMap<Box<str>, SortedSlabIndices>) -> Self {
         Self {

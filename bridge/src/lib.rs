@@ -4,6 +4,8 @@ mod logging;
 mod metadata;
 mod sort;
 
+pub use live::{cn_checkpoint, cn_poll, cn_scan, cn_scan_request_new, cn_watch};
+
 use search_cache::{SearchCache, SearchOptions, SearchQuery, SlabIndex, read_cache_with_format};
 use search_cancel::CancellationToken;
 use serde_json::{Value, json};
@@ -60,6 +62,12 @@ struct State {
     /// Walks that stopped reading, whose folders are walked again once they return;
     /// see `live::set_aside`.
     stalled: Vec<live::PendingWalk>,
+    /// Earliest durable event cursor before any unresolved stalled walk; saved
+    /// checkpoints stay behind this position until every stalled batch finishes
+    /// retrying and applying.
+    stalled_from: Option<u64>,
+    /// Whether the active `walk`/`applying` is a retry scheduled by `live::walk_again`.
+    retrying_stalled: bool,
     /// Paths `cn_remove_paths` removed during that walk or before it was applied,
     /// removed again after it.
     removed_during_walk: Vec<std::path::PathBuf>,
@@ -98,6 +106,8 @@ impl State {
             walk: None,
             applying: None,
             stalled: vec![],
+            stalled_from: None,
+            retrying_stalled: false,
             removed_during_walk: vec![],
             prune_volumes: false,
             replay_from: None,
@@ -770,7 +780,7 @@ mod tests {
         let root = temp.path().join("files");
         fs::create_dir(&root).unwrap();
         let index = temp.path().join("index.db");
-        SearchCache::walk_fs(&root).flush_to_file(&index).unwrap();
+        SearchCache::walk_fs(&root).flush_snapshot_to_file(&index).unwrap();
         let relocated = temp.path().join("relocated.db");
         fs::copy(&index, &relocated).unwrap();
         let inode = |path: &Path| fs::metadata(path).unwrap().ino();
@@ -835,7 +845,7 @@ mod tests {
         let cache = SearchCache::walk_fs(&root);
         assert_eq!(cache.event_history(), Some(history));
         let index = temp.path().join("index.db");
-        cache.flush_to_file(&index).unwrap();
+        cache.flush_snapshot_to_file(&index).unwrap();
         let scanned = read_cache_from_file(&index).unwrap();
         assert_eq!(scanned.event_history, Some(history));
         let ahead = current_event_id() + (1 << 40);
@@ -1245,7 +1255,7 @@ mod tests {
         let file = root.join("kept.txt");
         fs::write(&file, "short").unwrap();
         let index = temp.path().join("index.db");
-        SearchCache::walk_fs(&root).flush_to_file(&index).unwrap();
+        SearchCache::walk_fs(&root).flush_snapshot_to_file(&index).unwrap();
         let index = CString::new(index.to_str().unwrap()).unwrap();
         let query = CString::new("kept").unwrap();
         let empty = CString::new("").unwrap();
@@ -1319,7 +1329,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let old = temp.path().join("legacy.db");
-        SearchCache::walk_fs(&root).flush_to_file(&old).unwrap();
+        SearchCache::walk_fs(&root).flush_snapshot_to_file(&old).unwrap();
         let old_bytes = fs::read(&old).unwrap();
         let source = CString::new(old.to_str().unwrap()).unwrap();
         let destination = CString::new(temp.path().join("native.db").to_str().unwrap()).unwrap();
@@ -1776,9 +1786,15 @@ mod tests {
                 cached.as_ptr(),
             ));
             assert_eq!(selected["selection_count"], 5);
-            let top = reply(live::cn_selection_top_paths(&mut engine));
+            let top = reply(live::cn_selection_top_paths(&mut engine, 0));
             assert_eq!(top["status"], "ok");
             assert_eq!(top["paths"], json!([folder, other]));
+            assert_eq!(top["selection_count"], 2);
+            // A limit below the top-level count returns only the count so callers can confirm first.
+            let limited = reply(live::cn_selection_top_paths(&mut engine, 1));
+            assert_eq!(limited["status"], "ok");
+            assert_eq!(limited["selection_count"], 2);
+            assert!(limited.get("paths").is_none());
             // Other actions still get every selected item.
             assert_eq!(
                 reply(live::cn_selection_paths(&mut engine, 0))["paths"]
@@ -1928,7 +1944,7 @@ mod tests {
         }
         let path = tmp.path().join("snapshot");
         SearchCache::walk_fs(tmp.path())
-            .flush_to_file(&path)
+            .flush_snapshot_to_file(&path)
             .unwrap();
         let before = fs::read(&path).unwrap();
         let cpath = CString::new(path.to_str().unwrap()).unwrap();
@@ -2141,7 +2157,7 @@ mod tests {
         let croot = CString::new(root.to_str().unwrap()).unwrap();
         let empty_array = CString::new("[]").unwrap();
         let source = temp.path().join("original.db");
-        SearchCache::walk_fs(&root).flush_to_file(&source).unwrap();
+        SearchCache::walk_fs(&root).flush_snapshot_to_file(&source).unwrap();
         let before = fs::read(&source).unwrap();
         unsafe {
             let mut engine = ptr::null_mut();
@@ -2197,17 +2213,20 @@ mod tests {
                     .unwrap()
                     .ends_with("beta.txt")
             );
-            let indices = CString::new("[0]").unwrap();
-            let selected = reply(cn_paths(engine, 7, indices.as_ptr()));
-            let selected = CString::new(selected["paths"].to_string()).unwrap();
+            let ranges = CString::new("[[0,1]]").unwrap();
+            let null_cached = CString::new("null").unwrap();
+            let selected = reply(cn_select(engine, 7, ranges.as_ptr(), null_cached.as_ptr()));
+            assert_eq!(selected["status"], "ok");
+            assert_eq!(selected["selection_count"], 1);
+            let mapped = reply(cn_selected(engine, 7, false));
+            assert_eq!(mapped["ranges"], json!([[0, 1]]));
+            let paths = reply(cn_selection_paths(engine, 0));
+            assert_eq!(paths["paths"], selected["paths"]);
             assert_eq!(
-                reply(cn_locate(engine, 7, selected.as_ptr()))["indices"],
-                json!([0])
-            );
-            assert_eq!(
-                reply(cn_paths(engine, 6, indices.as_ptr()))["status"],
+                reply(cn_select(engine, 6, ranges.as_ptr(), null_cached.as_ptr()))["status"],
                 "stale"
             );
+            assert_eq!(reply(cn_selected(engine, 6, false))["status"], "stale");
             let checkpoint = temp.path().join("native/index.db");
             let destination = CString::new(checkpoint.to_str().unwrap()).unwrap();
             assert_eq!(
@@ -2223,6 +2242,252 @@ mod tests {
                 "ok"
             );
             cn_engine_close(reopened);
+        }
+    }
+
+    #[test]
+    fn checkpoint_stays_behind_stalled_walks_until_retries_finish() {
+        use everything_mac_sdk::{EventFlag, EventWatcher, FsEvent};
+        let _lock = TEST_LOCK.lock().unwrap();
+        let _limit = StallLimit::set(Duration::from_millis(80));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let checkpoint = temp.path().join("state/index.db");
+        let mut state = State::new(SearchCache::walk_fs(&root), root.clone());
+        let (events, watcher) = EventWatcher::manual();
+        state.watcher = Some(watcher);
+        state.checkpoint = Some(checkpoint.clone());
+        let id = state.cache.last_event_id();
+        let mut engine = Engine(Arc::new(Mutex::new(state)));
+
+        let folder1 = root.join("folder1");
+        let folder2 = root.join("folder2");
+        let later = root.join("later.txt");
+        fs::create_dir(&folder1).unwrap();
+        fs::write(folder1.join("a.txt"), "a").unwrap();
+        fs::create_dir(&folder2).unwrap();
+        fs::write(folder2.join("b.txt"), "b").unwrap();
+        fs::write(&later, "later").unwrap();
+
+        let (walked1, release1) = hold_walk(&folder1);
+        let send = |path: &Path, event_id: u64, flag: EventFlag| {
+            events
+                .send(vec![FsEvent {
+                    path: path.to_owned(),
+                    id: event_id,
+                    flag,
+                }])
+                .unwrap();
+        };
+        send(
+            &folder1,
+            id + 1,
+            EventFlag::ItemCreated | EventFlag::ItemIsDir,
+        );
+        send(
+            &later,
+            id + 2,
+            EventFlag::ItemCreated | EventFlag::ItemIsFile,
+        );
+        let poll = |engine: &mut Engine| unsafe { reply(live::cn_poll(engine, 0, false)) };
+        assert_eq!(poll(&mut engine)["walking"], true);
+        walked1.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let indexed = |engine: &Engine, path: &Path| {
+            engine
+                .0
+                .lock()
+                .unwrap()
+                .cache
+                .node_index_for_path(path)
+                .is_some()
+        };
+        let started = Instant::now();
+        while !indexed(&engine, &later) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            poll(&mut engine);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Stall a second folder after cursor has already moved to id + 2.
+        let (walked2, release2) = hold_walk(&folder2);
+        send(
+            &folder2,
+            id + 3,
+            EventFlag::ItemCreated | EventFlag::ItemIsDir,
+        );
+        assert_eq!(poll(&mut engine)["walking"], true);
+        walked2.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        while engine.0.lock().unwrap().stalled.len() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            poll(&mut engine);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Checkpoint while stalled: later.txt is persisted, but cursor stays at `id`.
+        assert_eq!(
+            unsafe { reply(live::cn_checkpoint(&mut engine, true)) }["status"],
+            "ok"
+        );
+        let saved = search_cache::read_cache_from_file(&checkpoint).unwrap();
+        assert_eq!(saved.last_event_id, id);
+
+        // Release only folder1; folder2 is still stalled so cursor must STILL stay at `id`.
+        drop(release1);
+        let started = Instant::now();
+        while !indexed(&engine, &folder1.join("a.txt")) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            poll(&mut engine);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            unsafe { reply(live::cn_checkpoint(&mut engine, true)) }["status"],
+            "ok"
+        );
+        let saved = search_cache::read_cache_from_file(&checkpoint).unwrap();
+        assert_eq!(saved.last_event_id, id);
+
+        // Release folder2 and hold its retry walk to prove cursor stays at `id` during retry too.
+        let (retry2, release_retry2) = hold_walk(&folder2);
+        drop(release2);
+        let started = Instant::now();
+        while retry2.try_recv().is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            poll(&mut engine);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.0.lock().unwrap().stalled.is_empty());
+        assert_eq!(
+            unsafe { reply(live::cn_checkpoint(&mut engine, true)) }["status"],
+            "ok"
+        );
+        let saved = search_cache::read_cache_from_file(&checkpoint).unwrap();
+        assert_eq!(
+            saved.last_event_id, id,
+            "cursor must stay clamped while retry walk is still running"
+        );
+
+        // Once folder2 finishes applying, the next checkpoint advances to id + 2.
+        drop(release_retry2);
+        let started = Instant::now();
+        while !indexed(&engine, &folder2.join("b.txt")) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            poll(&mut engine);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            unsafe { reply(live::cn_checkpoint(&mut engine, true)) }["status"],
+            "ok"
+        );
+        let saved = search_cache::read_cache_from_file(&checkpoint).unwrap();
+        assert_eq!(saved.last_event_id, id + 2);
+    }
+
+    #[test]
+    fn attribute_events_read_off_lock_and_discard_stale_removed_nodes() {
+        use everything_mac_sdk::{EventFlag, EventWatcher, FsEvent};
+        let _lock = TEST_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("target.txt");
+        let sibling = root.join("sibling.txt");
+        fs::write(&target, "1").unwrap();
+        fs::write(&sibling, "ok").unwrap();
+        let mut state = State::new(SearchCache::walk_fs(&root), root.clone());
+        let (events, watcher) = EventWatcher::manual();
+        state.watcher = Some(watcher);
+        let id = state.cache.last_event_id();
+        let mut engine = Engine(Arc::new(Mutex::new(state)));
+
+        fs::write(&target, "0123456789").unwrap();
+        let (walked, release) = hold_walk(&target);
+        events
+            .send(vec![FsEvent {
+                path: target.clone(),
+                id: id + 1,
+                flag: EventFlag::ItemModified | EventFlag::ItemIsFile,
+            }])
+            .unwrap();
+
+        // Poll starts the attribute read on WALK_POOL and returns without blocking on it.
+        let polled = unsafe { reply(live::cn_poll(&mut engine, 0, false)) };
+        assert_eq!(polled["status"], "ok");
+        assert_eq!(polled["walking"], true);
+        walked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While the attribute read is blocked, search and row reads succeed immediately.
+        let request = cn_request_new();
+        let query = CString::new("sibling").unwrap();
+        let empty = CString::default();
+        unsafe {
+            let searched = reply(cn_search(
+                &mut engine,
+                request,
+                1,
+                query.as_ptr(),
+                empty.as_ptr(),
+                false,
+            ));
+            assert_eq!(searched["status"], "ok");
+            assert_eq!(searched["total"], 1);
+            let rows = reply(cn_rows(&mut engine, 1, 0, 10));
+            assert_eq!(rows["status"], "ok");
+            assert_eq!(rows["rows"].as_array().unwrap().len(), 1);
+            cn_request_free(request);
+        }
+
+        // Remove the target while its attribute read is still pending.
+        fs::remove_file(&target).unwrap();
+        let removed_json = CString::new(json!([target]).to_string()).unwrap();
+        assert_eq!(
+            unsafe { reply(live::cn_remove_paths(&mut engine, removed_json.as_ptr())) }["status"],
+            "ok"
+        );
+        drop(release);
+
+        let started = Instant::now();
+        loop {
+            let polled = unsafe { reply(live::cn_poll(&mut engine, 0, false)) };
+            assert_eq!(polled["status"], "ok");
+            if polled["walking"] == false {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Stale attribute read did not resurrect the removed node or crash.
+        let mut state = engine.0.lock().unwrap();
+        assert!(state.cache.node_index_for_path(&target).is_none());
+        assert_eq!(state.cache.last_event_id(), id + 1);
+    }
+
+    #[test]
+    fn selection_rejects_strict_ancestors_of_custom_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().canonicalize().unwrap().join("a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("keep.txt");
+        fs::write(&file, "x").unwrap();
+
+        let state = State::new(SearchCache::walk_fs(&nested), nested.clone());
+        let mut engine = Engine(Arc::new(Mutex::new(state)));
+        let ranges = CString::new("[]").unwrap();
+        let cached = CString::new(
+            json!([PathBuf::from("/"), nested.parent().unwrap(), &file]).to_string(),
+        )
+        .unwrap();
+        unsafe {
+            let selected = reply(live::cn_select(
+                &mut engine,
+                99,
+                ranges.as_ptr(),
+                cached.as_ptr(),
+            ));
+            assert_eq!(selected["status"], "ok");
+            assert_eq!(selected["selection_count"], 1);
+            let paths = reply(live::cn_selection_paths(&mut engine, 0));
+            assert_eq!(paths["paths"], json!([file]));
         }
     }
 }

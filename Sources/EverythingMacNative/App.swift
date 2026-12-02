@@ -6,7 +6,6 @@ import SwiftUI
 
 struct ContentView: View {
   @Bindable var model: Model
-  var prefs: Preferences
   @State private var focusQuery: (() -> Void)?
   @State private var eventSelection = Set<FileEvent.ID>()
 
@@ -546,7 +545,7 @@ struct EverythingMacApp: App {
 
   var body: some Scene {
     WindowGroup("EverythingMac") {
-      ContentView(model: delegate.model, prefs: delegate.model.prefs)
+      ContentView(model: delegate.model)
         .background(WindowReader { delegate.attachSearchWindow($0) })
     }
     .commands {
@@ -569,7 +568,7 @@ struct EverythingMacApp: App {
         Divider()
         Button("Open Index…") { model.choose() }
           .keyboardShortcut("o", modifiers: [.command, .shift])
-          .disabled(model.scanning || model.closed)
+          .disabled(model.scanning || model.loading || model.closed)
       }
       CommandGroup(after: .textEditing) {
         Button("Find") { model.focusSearch?() }.keyboardShortcut("f")
@@ -584,7 +583,8 @@ struct EverythingMacApp: App {
       }
       CommandMenu("Index") {
         if model.snapshotOnly {
-          Button("Enable Live Updates") { model.enableLive() }.disabled(!model.ready)
+          Button("Enable Live Updates") { model.enableLive() }
+            .disabled(!model.ready || model.prefs.isolated || model.closed)
         } else {
           Toggle("Live Updates", isOn: liveUpdates).disabled(!model.ready || model.scanning)
         }

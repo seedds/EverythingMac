@@ -15,11 +15,13 @@ use std::{cell::RefCell, collections::BTreeMap, fmt};
 pub(crate) struct Names(HashSet<Box<str>>);
 
 impl Names {
-    /// The stored copy of `name`, added if new. It stays at its address until it
-    /// is dropped, including after `take` moves it.
-    pub(crate) fn intern(&mut self, name: &str) -> &'static str {
+    /// The stored copy of `name`, added if new, returning its raw address and
+    /// byte length without forming a `'static` string reference before ownership
+    /// is verified. It stays at its address until it is dropped, including after
+    /// `take` moves it.
+    pub(crate) fn intern_raw(&mut self, name: &str) -> (*const u8, usize) {
         let stored = self.0.get_or_insert_with(name, |name| Box::from(name));
-        unsafe { std::str::from_raw_parts(stored.as_ptr(), stored.len()) }
+        (stored.as_ptr(), stored.len())
     }
 
     /// Like `intern`, but keeps `name` itself as the stored copy when it is new, and
@@ -60,11 +62,12 @@ pub(crate) fn decoding<T>(decode: impl FnOnce() -> T) -> T {
     decode()
 }
 
-/// Decodes an item's name into the names being decoded.
+/// Decodes an item's name into the names being decoded, returning only its raw
+/// address and length until structure validation confirms the name index owns it.
 pub(crate) struct DecodeName;
 
 impl<'de> DeserializeSeed<'de> for DecodeName {
-    type Value = &'static str;
+    type Value = (*const u8, usize);
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         // Unlike `deserialize_str`, postcard's reader lends a reused buffer here.
@@ -73,7 +76,7 @@ impl<'de> DeserializeSeed<'de> for DecodeName {
 }
 
 impl Visitor<'_> for DecodeName {
-    type Value = &'static str;
+    type Value = (*const u8, usize);
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a name")
@@ -81,7 +84,7 @@ impl Visitor<'_> for DecodeName {
 
     fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
         DECODING
-            .with_borrow_mut(|names| names.as_mut().map(|names| names.intern(name)))
+            .with_borrow_mut(|names| names.as_mut().map(|names| names.intern_raw(name)))
             .ok_or_else(|| E::custom("item names are decoded only with their index"))
     }
 }

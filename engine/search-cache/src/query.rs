@@ -12,7 +12,6 @@ use fswalk::NodeFileType;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use query_segmentation::query_segmentation;
 use rayon::prelude::*;
-use regex::RegexBuilder;
 use search_cancel::CancellationToken;
 use std::path::Path;
 
@@ -243,7 +242,8 @@ impl SearchCache {
         let mut pending_globstar = false;
         let mut saw_matcher = false;
         let mut saw_globstar = false;
-        for matcher in matchers {
+        for (idx, matcher) in matchers.iter().enumerate() {
+            let has_following = idx + 1 < matchers.len();
             match matcher {
                 SegmentMatcher::GlobStar => {
                     saw_globstar = true;
@@ -257,6 +257,10 @@ impl SearchCache {
                         } else {
                             self.all_direct_children(nodes, token)
                         }
+                    } else if has_following {
+                        // Intermediate `*` can match structural ancestor segments
+                        // leading into the configured monitor root.
+                        self.name_index.all_indices(token)
                     } else {
                         self.search_empty(token)
                     }?;
@@ -332,11 +336,24 @@ impl SearchCache {
                     )
                 }
             },
+            SegmentMatcherConcrete::PlainNormalized { .. } => {
+                index.matching_nodes(|| |name: &str| matcher.matches(name), token)
+            }
             // Each range gets its own clone: clones do not share the regex cache pool.
             SegmentMatcherConcrete::Regex { regex } => index.matching_nodes(
                 || {
                     let regex = regex.clone();
                     move |name: &str| regex.is_match(name)
+                },
+                token,
+            ),
+            SegmentMatcherConcrete::RegexNormalized { raw, nfc } => index.matching_nodes(
+                || {
+                    let matcher = SegmentMatcherConcrete::RegexNormalized {
+                        raw: raw.clone(),
+                        nfc: nfc.clone(),
+                    };
+                    move |name: &str| matcher.matches(name)
                 },
                 token,
             ),
@@ -436,12 +453,9 @@ impl SearchCache {
         options: SearchOptions,
         token: CancellationToken,
     ) -> Result<Option<Vec<SlabIndex>>> {
-        let mut builder = RegexBuilder::new(pattern);
-        builder.case_insensitive(options.case_insensitive);
-        let regex = builder
-            .build()
+        let concrete = crate::segment::build_regex_matcher(pattern, options)
             .map_err(|err| anyhow!("Invalid regex pattern: {err}"))?;
-        let matcher = SegmentMatcher::Concrete(SegmentMatcherConcrete::Regex { regex });
+        let matcher = SegmentMatcher::Concrete(concrete);
         Ok(self.execute_matchers(std::slice::from_ref(&matcher), token))
     }
 
@@ -455,15 +469,9 @@ impl SearchCache {
         if let Some(base) = base
             && base.len() <= self.name_index.len()
         {
-            let regex = RegexBuilder::new(pattern)
-                .case_insensitive(options.case_insensitive)
-                .build()
+            let concrete = crate::segment::build_regex_matcher(pattern, options)
                 .map_err(|err| anyhow!("Invalid regex pattern: {err}"))?;
-            return Ok(self.match_candidates(
-                &SegmentMatcherConcrete::Regex { regex },
-                base,
-                token,
-            ));
+            return Ok(self.match_candidates(&concrete, base, token));
         }
         let Some(mut nodes) = self.evaluate_regex(pattern, options, token)? else {
             return Ok(None);
@@ -631,11 +639,27 @@ impl SearchCache {
         extensions: &[impl AsRef<str> + Sync],
         token: CancellationToken,
     ) -> Option<Vec<SlabIndex>> {
-        let listed = |list: &[&str], name: &str| {
-            extension_of(name)
-                .is_some_and(|ext| list.iter().any(|listed| listed.eq_ignore_ascii_case(ext)))
-        };
         let extensions: Vec<&str> = extensions.iter().map(AsRef::as_ref).collect();
+        let non_ascii_exts: Vec<String> = extensions
+            .iter()
+            .filter(|ext| !crate::segment::is_normalization_inert(ext))
+            .map(|ext| {
+                unicode_normalization::UnicodeNormalization::nfc(*ext)
+                    .collect::<String>()
+                    .to_lowercase()
+            })
+            .collect();
+        let listed = |list: &[&str], nfc_list: &[String], name: &str| {
+            extension_of(name).is_some_and(|ext| {
+                list.iter().any(|listed| listed.eq_ignore_ascii_case(ext))
+                    || (!nfc_list.is_empty() && !ext.is_ascii() && {
+                        let ext_nfc = unicode_normalization::UnicodeNormalization::nfc(ext)
+                            .collect::<String>()
+                            .to_lowercase();
+                        nfc_list.iter().any(|listed| listed == &ext_nfc)
+                    })
+            })
+        };
         let packages: Vec<&str> = extensions
             .iter()
             .copied()
@@ -643,9 +667,10 @@ impl SearchCache {
             .collect();
         let nodes = match base {
             Some(nodes) => nodes,
-            None => self
-                .name_index
-                .matching_nodes(|| |name: &str| listed(&extensions, name), token)?,
+            None => self.name_index.matching_nodes(
+                || |name: &str| listed(&extensions, &non_ascii_exts, name),
+                token,
+            )?,
         };
         let file_nodes = &self.file_nodes;
         filter_nodes(nodes, token, |index| {
@@ -656,12 +681,12 @@ impl SearchCache {
                     node.name()
                         .rsplit_once('.')
                         .is_some_and(|(stem, _)| !stem.is_empty())
-                        && listed(&packages, node.name())
+                        && listed(&packages, &[], node.name())
                 }
                 // Symlinks and other items match by name like files, as they do
                 // before their metadata is read.
                 NodeFileType::File | NodeFileType::Symlink | NodeFileType::Unknown => {
-                    listed(&extensions, node.name())
+                    listed(&extensions, &non_ascii_exts, node.name())
                 }
             }
         })
@@ -1582,6 +1607,7 @@ fn difference_in_place(
 mod candidate_matching_tests {
     use super::*;
     use everything_mac_sdk::{EventFlag, FsEvent};
+    use regex::RegexBuilder;
     use std::fs;
     use tempdir::TempDir;
 

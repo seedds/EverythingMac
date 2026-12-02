@@ -4,50 +4,21 @@
 //! then compares what the pass read with the values saved in INDEX. With `--idle`,
 //! nothing searches during the pass, so its CPU time is the pass's alone.
 //! Usage: metadata_backfill INDEX [--idle] [QUERY...]
-// Links the bridge, whose C functions are declared below.
-use everything_mac_native_prototype as _;
+mod common;
+
+use common::reply;
+use everything_mac_native_prototype::{
+    cn_checkpoint, cn_engine_close, cn_engine_open, cn_poll, cn_request_free, cn_request_new,
+    cn_search, cn_watch,
+};
 use fswalk::NodeFileType;
 use search_cache::{SlabIndex, SlabNodeMetadataCompact, read_cache_from_file, write_cache_to_file};
 use serde_json::{Value, json};
 use std::{
-    ffi::{CString, c_char},
+    ffi::CString,
     path::Path,
     time::{Duration, Instant},
 };
-
-#[repr(C)]
-struct Buffer {
-    data: *mut u8,
-    len: usize,
-}
-enum Engine {}
-enum Request {}
-unsafe extern "C" {
-    fn cn_engine_open(path: *const c_char, out: *mut *mut Engine) -> Buffer;
-    fn cn_watch(engine: *mut Engine, enabled: bool, checkpoint: *const c_char) -> Buffer;
-    fn cn_poll(engine: *mut Engine, since_processed: u64, include_events: bool) -> Buffer;
-    fn cn_request_new() -> *mut Request;
-    fn cn_request_free(request: *mut Request);
-    fn cn_search(
-        engine: *mut Engine,
-        request: *const Request,
-        generation: u64,
-        query: *const c_char,
-        directory: *const c_char,
-        case_sensitive: bool,
-    ) -> Buffer;
-    fn cn_checkpoint(engine: *mut Engine, include_events: bool) -> Buffer;
-    fn cn_engine_close(engine: *mut Engine);
-    fn cn_buffer_free(buffer: Buffer);
-}
-
-fn reply(buffer: Buffer) -> Value {
-    let value =
-        serde_json::from_slice(unsafe { std::slice::from_raw_parts(buffer.data, buffer.len) })
-            .unwrap();
-    unsafe { cn_buffer_free(buffer) };
-    value
-}
 
 fn summary(mut ms: Vec<f64>) -> Value {
     if ms.is_empty() {
@@ -92,13 +63,11 @@ fn main() {
     let index = base.join("index.db");
     let mut storage = read_cache_from_file(Path::new(&source)).expect("read INDEX");
     let saved: Vec<(SlabIndex, SlabNodeMetadataCompact)> = storage
-        .slab
-        .iter()
-        .filter(|(_, node)| node.metadata.file_type_hint() != NodeFileType::Dir)
-        .map(|(id, node)| (id, node.metadata))
+        .iter_metadata()
+        .filter(|(_, metadata)| metadata.file_type_hint() != NodeFileType::Dir)
         .collect();
     for &(id, _) in &saved {
-        storage.slab[id].metadata = SlabNodeMetadataCompact::none();
+        storage.set_metadata(id, SlabNodeMetadataCompact::none());
     }
     write_cache_to_file(&index, &storage).unwrap();
     drop(storage);
@@ -117,7 +86,7 @@ fn main() {
     let mut generation = 0;
     let mut search = |query: &CString| {
         generation += 1;
-        let request = unsafe { cn_request_new() };
+        let request = cn_request_new();
         let started = Instant::now();
         let replied = unsafe {
             reply(cn_search(
@@ -174,7 +143,7 @@ fn main() {
     let read = read_cache_from_file(&checkpoint).expect("read the saved result");
     let (mut same, mut different, mut missing, mut unaccessible) = (0, 0, 0, 0);
     for &(id, before) in &saved {
-        let after = read.slab[id].metadata;
+        let after = read.metadata(id).unwrap();
         if after.is_none() {
             missing += 1;
         } else if after == before {
@@ -188,7 +157,7 @@ fn main() {
     println!(
         "{}",
         json!({
-            "entries": read.slab.len(),
+            "entries": read.len(),
             "cleared": saved.len(),
             "backfill_s": backfill_s,
             "per_s": saved.len() as f64 / backfill_s,

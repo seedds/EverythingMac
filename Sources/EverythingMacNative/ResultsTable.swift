@@ -269,12 +269,11 @@ struct ResultsTable: NSViewRepresentable {
       switch column.rawValue {
       case "Name":
         // String-only parsing: URL(fileURLWithPath:) can stat the path on the UI thread.
-        setText(label, (item.path as NSString).lastPathComponent, highlight: true)
+        setText(label, (item.path as NSString).lastPathComponent)
         icon(item, cell: cell)
       case "Path":
         setText(
-          label, item.path == "/" ? "/" : (item.path as NSString).deletingLastPathComponent,
-          highlight: true)
+          label, item.path == "/" ? "/" : (item.path as NSString).deletingLastPathComponent)
       case "Size":
         label.stringValue =
           item.is_directory ? "—" : item.allocated_size.map(Self.sizes.string(fromByteCount:)) ?? "—"
@@ -302,21 +301,19 @@ struct ResultsTable: NSViewRepresentable {
       return paragraph
     }()
     /// Builds attributed text only when a highlighted term occurs in the value.
-    private func setText(_ label: NSTextField, _ string: String, highlight: Bool) {
+    private func setText(_ label: NSTextField, _ string: String) {
       let text = string as NSString
       var ranges: [NSRange] = []
-      if highlight {
-        let options: NSString.CompareOptions = model.displayedSensitive ? [] : [.caseInsensitive]
-        for term in model.highlights where !term.isEmpty {
-          var start = 0
-          while start < text.length {
-            let found = text.range(
-              of: term, options: options,
-              range: NSRange(location: start, length: text.length - start))
-            if found.location == NSNotFound || found.length == 0 { break }
-            ranges.append(found)
-            start = NSMaxRange(found)
-          }
+      let options: NSString.CompareOptions = model.displayedSensitive ? [] : [.caseInsensitive]
+      for term in model.highlights where !term.isEmpty {
+        var start = 0
+        while start < text.length {
+          let found = text.range(
+            of: term, options: options,
+            range: NSRange(location: start, length: text.length - start))
+          if found.location == NSNotFound || found.length == 0 { break }
+          ranges.append(found)
+          start = NSMaxRange(found)
         }
       }
       guard !ranges.isEmpty else {

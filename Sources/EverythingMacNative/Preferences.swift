@@ -227,14 +227,12 @@ func messageError(_ message: String) -> NSError {
 struct PreferencesView: View {
   var prefs: Preferences
   @Bindable var model: Model
-  var close: () -> Void
   /// Index scope edits; committed only by Apply & Rebuild.
   @State private var draft: Preferences
   @State private var error: String?
-  init(prefs: Preferences, model: Model, close: @escaping () -> Void) {
+  init(prefs: Preferences, model: Model) {
     self.prefs = prefs
     self.model = model
-    self.close = close
     let copy = Preferences(isolated: true)
     copy.apply(prefs.values)
     _draft = State(initialValue: copy)

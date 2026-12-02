@@ -203,7 +203,7 @@ fn test_persistent_roundtrip() {
     let cache_path = tmp.path().join("cache.zstd");
     let cache = SearchCache::walk_fs(tmp.path());
     let original_total = cache.get_total_files();
-    cache.flush_to_file(&cache_path).unwrap();
+    cache.flush_snapshot_to_file(&cache_path).unwrap();
     let loaded = SearchCache::try_read_persistent_cache(
         tmp.path(),
         &cache_path,
@@ -221,7 +221,7 @@ fn decoded_snapshot_constructor_matches_validated_loader() {
     fs::write(tmp.path().join("résumé.txt"), b"fixture").unwrap();
     let snapshot = tmp.path().join("index.zstd");
     SearchCache::walk_fs(tmp.path())
-        .flush_to_file(&snapshot)
+        .flush_snapshot_to_file(&snapshot)
         .unwrap();
     let before = fs::read(&snapshot).unwrap();
     let mut decoded = SearchCache::from_persistent_storage(

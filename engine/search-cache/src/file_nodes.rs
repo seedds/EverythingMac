@@ -98,26 +98,6 @@ impl FileNodes {
     pub(crate) fn slab(&self) -> &ThinSlab<SlabNode> {
         &self.slab
     }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        PathBuf,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-        SlabIndex,
-        ThinSlab<SlabNode>,
-    ) {
-        let Self {
-            path,
-            ignore_paths,
-            include_paths,
-            slab,
-            root,
-            ..
-        } = self;
-        (path, ignore_paths, include_paths, root, slab)
-    }
 }
 
 impl Deref for FileNodes {

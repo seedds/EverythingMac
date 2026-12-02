@@ -49,13 +49,13 @@ CNBuffer cn_validate_exclusions(const char *patterns);
 // only with include_events (quit and index switches); later launches replay it.
 CNBuffer cn_checkpoint(CNEngine *engine, bool include_events);
 CNBuffer cn_sort(CNEngine *engine, const char *sort);
-CNBuffer cn_paths(CNEngine *engine, uint64_t generation, const char *indices);
-CNBuffer cn_locate(CNEngine *engine, uint64_t generation, const char *paths);
 CNBuffer cn_select(CNEngine *engine, uint64_t generation, const char *ranges, const char *cached);
 CNBuffer cn_selected(CNEngine *engine, uint64_t generation, bool paths);
 // Explicit actions resolve retained selection identities across live row invalidation.
 // `limit` bounds the paths returned; 0 returns every selected path.
 CNBuffer cn_selection_paths(CNEngine *engine, size_t limit);
-CNBuffer cn_selection_top_paths(CNEngine *engine);
+// When `limit > 0` and more than `limit` top-level items are selected, returns only
+// `selection_count` without materializing paths so callers can confirm first.
+CNBuffer cn_selection_top_paths(CNEngine *engine, size_t limit);
 CNBuffer cn_transfer_selection(CNEngine *from, CNEngine *to);
 #endif

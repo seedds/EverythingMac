@@ -250,8 +250,9 @@ To search an index without monitoring the filesystem or writing an index:
 ./run.sh --snapshot --index /absolute/path/to/everything-mac.db
 ```
 
-**File → Open Index…** also enters snapshot mode. **Index → Enable Live Updates** switches the
-loaded index to live mode and saves subsequent checkpoints in the native store.
+**File → Open Index…** also enters snapshot mode; in a normal instance, **Index → Enable Live Updates**
+switches that loaded index to live mode and saves subsequent checkpoints in the native store.
+Isolated `--snapshot` launches stay read-only and do not write to the native store.
 Missing or incompatible snapshots produce an actionable error without starting a
 scan.
 

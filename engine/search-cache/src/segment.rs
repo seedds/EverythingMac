@@ -1,5 +1,6 @@
 use query_segmentation::{Segment, SegmentConcrete};
 use regex::{Regex, RegexBuilder};
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchOptions {
@@ -23,22 +24,110 @@ pub(crate) enum SegmentMatcher {
 
 #[derive(Clone, Debug)]
 pub(crate) enum SegmentMatcherConcrete {
-    Plain { kind: SegmentKind, needle: String },
-    Regex { regex: Regex },
+    Plain {
+        kind: SegmentKind,
+        needle: String,
+    },
+    PlainNormalized {
+        kind: SegmentKind,
+        variants: Vec<String>,
+        nfc: String,
+    },
+    Regex {
+        regex: Regex,
+    },
+    RegexNormalized {
+        raw: Regex,
+        nfc: Regex,
+    },
+}
+
+pub(crate) fn is_normalization_inert(value: &str) -> bool {
+    value.is_ascii()
+        || (matches!(is_nfc_quick(value.chars()), IsNormalized::Yes)
+            && matches!(is_nfd_quick(value.chars()), IsNormalized::Yes))
+}
+
+pub(crate) fn normalization_variants(value: &str) -> Vec<String> {
+    if is_normalization_inert(value) {
+        return vec![value.to_string()];
+    }
+    let mut variants = vec![value.to_string()];
+    let nfc: String = value.nfc().collect();
+    if !variants.contains(&nfc) {
+        variants.push(nfc);
+    }
+    let nfd: String = value.nfd().collect();
+    if !variants.contains(&nfd) {
+        variants.push(nfd);
+    }
+    variants
+}
+
+fn match_plain(kind: SegmentKind, candidate: &str, needle: &str) -> bool {
+    match kind {
+        SegmentKind::Substr => candidate.contains(needle),
+        SegmentKind::Prefix => candidate.starts_with(needle),
+        SegmentKind::Suffix => candidate.ends_with(needle),
+        SegmentKind::Exact => candidate == needle,
+    }
 }
 
 impl SegmentMatcherConcrete {
     pub(crate) fn matches(&self, candidate: &str) -> bool {
         match self {
-            SegmentMatcherConcrete::Plain { kind, needle } => match kind {
-                SegmentKind::Substr => candidate.contains(needle),
-                SegmentKind::Prefix => candidate.starts_with(needle),
-                SegmentKind::Suffix => candidate.ends_with(needle),
-                SegmentKind::Exact => candidate == needle,
-            },
+            SegmentMatcherConcrete::Plain { kind, needle } => match_plain(*kind, candidate, needle),
+            SegmentMatcherConcrete::PlainNormalized {
+                kind,
+                variants,
+                nfc,
+            } => {
+                if variants.iter().any(|v| match_plain(*kind, candidate, v)) {
+                    return true;
+                }
+                if !candidate.is_ascii() {
+                    let candidate_nfc: String = candidate.nfc().collect();
+                    return match_plain(*kind, &candidate_nfc, nfc);
+                }
+                false
+            }
             SegmentMatcherConcrete::Regex { regex } => regex.is_match(candidate),
+            SegmentMatcherConcrete::RegexNormalized { raw, nfc } => {
+                if raw.is_match(candidate) {
+                    return true;
+                }
+                if !candidate.is_ascii() {
+                    let candidate_nfc: String = candidate.nfc().collect();
+                    return nfc.is_match(&candidate_nfc);
+                }
+                false
+            }
         }
     }
+}
+
+pub(crate) fn build_regex_matcher(
+    pattern: &str,
+    options: SearchOptions,
+) -> Result<SegmentMatcherConcrete, regex::Error> {
+    let mut builder = RegexBuilder::new(pattern);
+    builder.case_insensitive(options.case_insensitive);
+    let regex = builder.build()?;
+    if is_normalization_inert(pattern) {
+        return Ok(SegmentMatcherConcrete::Regex { regex });
+    }
+    let nfc_pattern: String = pattern.nfc().collect();
+    let nfc = if nfc_pattern == pattern {
+        Some(regex.clone())
+    } else {
+        let mut nfc_builder = RegexBuilder::new(&nfc_pattern);
+        nfc_builder.case_insensitive(options.case_insensitive);
+        nfc_builder.build().ok()
+    };
+    Ok(match nfc {
+        Some(nfc) => SegmentMatcherConcrete::RegexNormalized { raw: regex, nfc },
+        None => SegmentMatcherConcrete::Regex { regex },
+    })
 }
 
 fn wildcard_to_regex(pattern: &str) -> String {
@@ -73,6 +162,22 @@ pub(crate) fn build_segment_matchers(
         .collect()
 }
 
+fn concrete_regex_pattern(kind: SegmentKind, value: &str, is_wildcard: bool) -> String {
+    if is_wildcard {
+        // Wildcard pattern is /exact/ by default, so we don't need to
+        // adjust it based on SegmentKind.
+        wildcard_to_regex(value)
+    } else {
+        let base = regex::escape(value);
+        match kind {
+            SegmentKind::Substr => base,
+            SegmentKind::Prefix => format!("^(?:{base})"),
+            SegmentKind::Suffix => format!("(?:{base})$"),
+            SegmentKind::Exact => format!("^(?:{base})$"),
+        }
+    }
+}
+
 fn build_concrete_segment_matcher(
     segment: &SegmentConcrete<'_>,
     options: SearchOptions,
@@ -80,30 +185,45 @@ fn build_concrete_segment_matcher(
     let kind = segment_kind(segment);
     let value = segment_value(segment);
     let is_wildcard = value.contains('*') || value.contains('?');
+    let inert = is_normalization_inert(value);
     if options.case_insensitive || is_wildcard {
-        let pattern = if is_wildcard {
-            // Wildcard pattern is /exact/ by default, so we don't need to
-            // adjust it based on SegmentKind.
-            wildcard_to_regex(value)
-        } else {
-            let base = regex::escape(value);
-            match kind {
-                SegmentKind::Substr => base,
-                SegmentKind::Prefix => format!("^(?:{base})"),
-                SegmentKind::Suffix => format!("(?:{base})$"),
-                SegmentKind::Exact => format!("^(?:{base})$"),
-            }
-        };
+        let pattern = concrete_regex_pattern(kind, value, is_wildcard);
         let mut builder = RegexBuilder::new(&pattern);
         builder.case_insensitive(options.case_insensitive);
-        builder
-            .build()
-            .map(|regex| SegmentMatcher::Concrete(SegmentMatcherConcrete::Regex { regex }))
-    } else {
+        let regex = builder.build()?;
+        if inert {
+            Ok(SegmentMatcher::Concrete(SegmentMatcherConcrete::Regex {
+                regex,
+            }))
+        } else {
+            let nfc_value: String = value.nfc().collect();
+            let nfc = if nfc_value == value {
+                regex.clone()
+            } else {
+                let nfc_pattern = concrete_regex_pattern(kind, &nfc_value, is_wildcard);
+                let mut nfc_builder = RegexBuilder::new(&nfc_pattern);
+                nfc_builder.case_insensitive(options.case_insensitive);
+                nfc_builder.build()?
+            };
+            Ok(SegmentMatcher::Concrete(
+                SegmentMatcherConcrete::RegexNormalized { raw: regex, nfc },
+            ))
+        }
+    } else if inert {
         Ok(SegmentMatcher::Concrete(SegmentMatcherConcrete::Plain {
             kind,
             needle: value.to_string(),
         }))
+    } else {
+        let variants = normalization_variants(value);
+        let nfc = value.nfc().collect();
+        Ok(SegmentMatcher::Concrete(
+            SegmentMatcherConcrete::PlainNormalized {
+                kind,
+                variants,
+                nfc,
+            },
+        ))
     }
 }
 
@@ -528,10 +648,12 @@ mod tests {
         };
         let matchers = build_segment_matchers(&segments, opts).unwrap();
         match &matchers[0] {
-            SegmentMatcher::Concrete(SegmentMatcherConcrete::Plain { needle, .. }) => {
-                assert_eq!(needle, "Café");
+            SegmentMatcher::Concrete(concrete @ SegmentMatcherConcrete::PlainNormalized { .. }) => {
+                assert!(concrete.matches("Café"));
+                assert!(concrete.matches("Cafe\u{0301}"));
+                assert!(!concrete.matches("café"));
             }
-            _ => panic!("Expected plain matcher"),
+            _ => panic!("Expected normalized plain matcher"),
         }
     }
 
@@ -543,11 +665,11 @@ mod tests {
         };
         let matchers = build_segment_matchers(&segments, opts).unwrap();
         match &matchers[0] {
-            SegmentMatcher::Concrete(SegmentMatcherConcrete::Regex { regex }) => {
-                assert!(regex.is_match("café"));
-                // Basic ASCII case fold works; regex crate may not fold é to É on all platforms, so we only check lowercase.
+            SegmentMatcher::Concrete(concrete @ SegmentMatcherConcrete::RegexNormalized { .. }) => {
+                assert!(concrete.matches("café"));
+                assert!(concrete.matches("cafe\u{0301}"));
             }
-            _ => panic!("Expected regex matcher"),
+            _ => panic!("Expected normalized regex matcher"),
         }
     }
 

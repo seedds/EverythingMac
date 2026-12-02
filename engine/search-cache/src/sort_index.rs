@@ -117,6 +117,9 @@ impl SearchCache {
         token: CancellationToken,
     ) -> Option<()> {
         token.is_cancelled()?;
+        if results.len() < 2 {
+            return Some(());
+        }
         self.ensure_sort_index(column);
         token.is_cancelled()?;
         let order = self.sort_indexes.orders[column as usize].as_ref().unwrap();
@@ -446,5 +449,71 @@ mod tests {
             .collect();
         assert_eq!(same[0], id);
         assert_eq!(maintained, rebuilt_ids(&mut cache, SortColumn::Filename));
+    }
+
+    #[test]
+    fn empty_and_singleton_sorts_do_not_build_orders() {
+        let temp = tempdir::TempDir::new("sort-trivial").unwrap();
+        fs::write(temp.path().join("alpha.txt"), "a").unwrap();
+        fs::write(temp.path().join("beta.txt"), "bb").unwrap();
+        let mut cache = SearchCache::walk_fs(temp.path());
+        let id = cache
+            .node_index_for_path(&temp.path().join("alpha.txt"))
+            .unwrap();
+
+        let mut empty = Vec::new();
+        assert!(
+            cache
+                .sort_results(&mut empty, SortColumn::Mtime, true, CancellationToken::noop())
+                .is_some()
+        );
+        let mut single = vec![id];
+        assert!(
+            cache
+                .sort_results(
+                    &mut single,
+                    SortColumn::Mtime,
+                    true,
+                    CancellationToken::noop()
+                )
+                .is_some()
+        );
+        assert_eq!(single, vec![id]);
+        for col in [
+            SortColumn::Filename,
+            SortColumn::FullPath,
+            SortColumn::Mtime,
+        ] {
+            assert!(
+                cache.sort_indexes.orders[col as usize].is_none(),
+                "{col:?} should stay unbuilt for < 2 results"
+            );
+        }
+
+        // Cancelled trivial sort still reports cancellation.
+        let cancelled = CancellationToken::new_search();
+        let _ = CancellationToken::new_search();
+        assert!(
+            cache
+                .sort_results(&mut empty, SortColumn::Mtime, false, cancelled)
+                .is_none()
+        );
+
+        // Two-row sort still builds and orders properly.
+        let other = cache
+            .node_index_for_path(&temp.path().join("beta.txt"))
+            .unwrap();
+        let mut pair = vec![other, id];
+        assert!(
+            cache
+                .sort_results(
+                    &mut pair,
+                    SortColumn::Filename,
+                    false,
+                    CancellationToken::noop()
+                )
+                .is_some()
+        );
+        assert_eq!(pair, vec![id, other]);
     }
 }

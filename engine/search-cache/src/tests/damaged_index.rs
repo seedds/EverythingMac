@@ -25,7 +25,7 @@ fn saved_index(label: &str) -> (TempDir, PathBuf) {
         fs::write(root.join(file), b"x").unwrap();
     }
     let index = tmp.path().join("index.db");
-    SearchCache::walk_fs(&root).flush_to_file(&index).unwrap();
+    SearchCache::walk_fs(&root).flush_snapshot_to_file(&index).unwrap();
     (tmp, index)
 }
 
@@ -91,6 +91,16 @@ fn damaged_structure_is_rejected() {
         (
             "indexed under another name",
             Box::new(move |s| {
+                s.name_index
+                    .insert("ghost".into(), crate::SortedSlabIndices::new(beta));
+            }),
+        ),
+        (
+            "indexed under another name",
+            Box::new(move |s| {
+                // Replace the key outright so `beta`'s interned name is absent from
+                // `name_index` and dropped before `check_structure` inspects `beta`.
+                std::mem::forget(s.name_index.remove_entry("beta"));
                 s.name_index
                     .insert("ghost".into(), crate::SortedSlabIndices::new(beta));
             }),

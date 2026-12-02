@@ -162,8 +162,10 @@ pub(super) struct PendingWalk {
     active: Arc<AtomicBool>,
     /// When a poll last noticed the walk reading, or the walk started.
     last_active: Instant,
-    /// The paths the walk reads, to walk again if it is set aside.
+    /// Structural paths the walk reads, to walk again if it is set aside.
     paths: Vec<PathBuf>,
+    /// Attribute-only targets, kept separate so retries never walk subtrees.
+    attribute_retries: Vec<(PathBuf, fswalk::NodeFileType)>,
     started: Instant,
 }
 
@@ -206,8 +208,9 @@ pub(super) fn start_walk(scan: EventScan) -> PendingWalk {
     let reading = active.clone();
     let (sender, result) = mpsc::sync_channel(1);
     let paths = scan.paths().to_vec();
+    let attribute_retries = scan.attribute_retries();
     #[cfg(test)]
-    let gate = super::tests::walk_gate(scan.paths());
+    let gate = super::tests::walk_gate(&scan.all_paths());
     WALK_POOL.spawn(move || {
         let scanned = catch_unwind(AssertUnwindSafe(|| {
             // Walks check for cancellation at every item they read. Writing only
@@ -233,6 +236,7 @@ pub(super) fn start_walk(scan: EventScan) -> PendingWalk {
         active,
         last_active: Instant::now(),
         paths,
+        attribute_retries,
         started: Instant::now(),
     }
 }
@@ -265,17 +269,25 @@ pub(super) fn finish_walk(
         };
         let walk = state.walk.take().expect("matched above");
         let took = walk.started.elapsed();
+        let count = walk.paths.len() + walk.attribute_retries.len();
         if took >= SLOW_WALK {
-            info!("Walked {} changed paths in {took:.1?}", walk.paths.len());
+            info!("Walked {count} changed paths in {took:.1?}");
         }
         let Some(scanned) = scanned else {
             // Only a panic ends a walk early; what it covered needs a full rescan.
+            state.retrying_stalled = false;
             warn!("Full rescan needed: a folder walk panicked");
             state.watcher = None;
             state.needs_rescan = true;
             *changed = true;
             return true;
         };
+        if scanned.needs_rescan() {
+            state.retrying_stalled = false;
+            stop_for_rescan(state, "root attribute event could not be applied in place");
+            *changed = true;
+            return true;
+        }
         state.applying = Some(scanned.into_changes());
     }
     let changes = state.applying.as_mut().expect("set above");
@@ -286,6 +298,13 @@ pub(super) fn finish_walk(
         return false;
     }
     state.applying = None;
+    if state.retrying_stalled {
+        state.retrying_stalled = false;
+        if state.stalled.is_empty() {
+            state.stalled_from = None;
+            state.events_dirty = true;
+        }
+    }
     // The walk may have read items that the app removed while it ran.
     let removed = std::mem::take(&mut state.removed_during_walk);
     if !removed.is_empty() {
@@ -298,11 +317,19 @@ pub(super) fn finish_walk(
 /// folders are walked again once it returns, after the changes applied meanwhile.
 fn set_aside(state: &mut State) {
     let walk = state.walk.take().expect("a walk is pending");
+    if state.stalled_from.is_none() {
+        // Keep saved checkpoints behind the earliest unresolved batch until every
+        // set-aside walk and its retry have finished applying.
+        state.stalled_from = Some(state.cache.last_event_id());
+    }
+    state.retrying_stalled = false;
     warn!(
         "A folder walk read nothing for {:?}; set aside {} paths, such as {:?}",
         walk_stall(),
-        walk.paths.len(),
-        walk.paths.first()
+        walk.paths.len() + walk.attribute_retries.len(),
+        walk.paths
+            .first()
+            .or_else(|| walk.attribute_retries.first().map(|(p, _)| p))
     );
     walk.cancel.store(true, Ordering::Relaxed);
     // Paths the app removed meanwhile are out of the index, and stay out.
@@ -314,21 +341,45 @@ fn set_aside(state: &mut State) {
 /// whether a walk is still pending.
 fn walk_again(state: &mut State, deadline: Instant, changed: &mut bool) -> bool {
     let mut paths = Vec::new();
+    let mut attributes = Vec::new();
     state.stalled.retain(|walk| {
         let waiting = matches!(walk.result.try_recv(), Err(mpsc::TryRecvError::Empty));
         if !waiting {
             paths.extend(walk.paths.iter().cloned());
+            attributes.extend(walk.attribute_retries.iter().cloned());
         }
         waiting
     });
-    if paths.is_empty() {
+    if paths.is_empty() && attributes.is_empty() {
         return false;
     }
-    state.walk = Some(start_walk(state.cache.walk_again(paths)));
-    !finish_walk(state, deadline, deadline, changed)
+    match state.cache.walk_again(paths, attributes) {
+        Ok(scan) if scan.is_empty() => {
+            if state.stalled.is_empty() {
+                state.stalled_from = None;
+                state.events_dirty = true;
+            }
+            false
+        }
+        Ok(scan) => {
+            state.retrying_stalled = true;
+            state.walk = Some(start_walk(scan));
+            !finish_walk(state, deadline, deadline, changed)
+        }
+        Err(HandleFSEError::Rescan | HandleFSEError::Dropped) => {
+            stop_for_rescan(state, "a set-aside root attribute event requires rescan");
+            *changed = true;
+            false
+        }
+    }
 }
 
 fn apply_scanned(state: &mut State, scanned: ScannedEvents, changed: &mut bool) {
+    if scanned.needs_rescan() {
+        stop_for_rescan(state, "root attribute event could not be applied in place");
+        *changed = true;
+        return;
+    }
     let old_checkpoint = state.cache.last_event_id();
     *changed |= state.cache.apply_fs_events(scanned);
     state.events_dirty |= state.cache.last_event_id() != old_checkpoint;
@@ -565,7 +616,7 @@ fn apply_events(state: &mut State, changed: &mut bool, watcher_stopped: &mut boo
         walking = walk_again(state, deadline, changed);
     }
     for _ in 0..16 {
-        if walking || state.needs_rescan {
+        if walking || state.needs_rescan || Instant::now() >= deadline {
             break;
         }
         let events = match state.watcher.as_ref().map(|w| w.try_recv()) {
@@ -861,12 +912,18 @@ pub unsafe extern "C" fn cn_checkpoint(engine: *mut Engine, include_events: bool
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("Another instance is saving the native index".into());
         }
+        let current_event_id = state.cache.last_event_id();
+        let durable_event_id = state
+            .stalled_from
+            .map_or(current_event_id, |from| from.min(current_event_id));
         state
             .cache
-            .flush_snapshot_to_file(&path)
+            .flush_snapshot_to_file_at(&path, durable_event_id)
             .map_err(|e| format!("{e:#}"))?;
         state.dirty = false;
-        state.events_dirty = false;
+        // If clamped behind unresolved stalled work, keep events_dirty set so the
+        // advanced cursor is saved once every stalled batch finishes applying.
+        state.events_dirty = durable_event_id < current_event_id;
         Ok(json!({"status":"ok"}))
     })
 }
@@ -888,67 +945,6 @@ pub unsafe extern "C" fn cn_sort(engine: *mut Engine, sort: *const c_char) -> Bu
     })
 }
 
-/// # Safety
-/// Valid handle and JSON positions. Used only for explicit selection/file actions.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cn_paths(
-    engine: *mut Engine,
-    generation: u64,
-    indices: *const c_char,
-) -> Buffer {
-    guarded(|| {
-        let indices: Vec<usize> =
-            serde_json::from_str(&unsafe { text(indices)? }).map_err(|e| e.to_string())?;
-        let engine = unsafe { engine.as_ref() }.ok_or("No index loaded")?;
-        let state = engine
-            .0
-            .lock()
-            .map_err(|_| "Engine faulted; reopen index")?;
-        if state.generation != generation {
-            return Ok(json!({"status":"stale"}));
-        }
-        let paths: Vec<_> = indices
-            .into_iter()
-            .filter_map(|i| state.results.get(i))
-            .filter_map(|id| state.cache.node_path(*id))
-            .collect();
-        Ok(json!({"status":"ok", "paths":paths}))
-    })
-}
-
-/// # Safety
-/// Valid handle and JSON paths; resolves current identities rather than stale slab IDs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cn_locate(
-    engine: *mut Engine,
-    generation: u64,
-    paths: *const c_char,
-) -> Buffer {
-    guarded(|| {
-        let paths: Vec<PathBuf> =
-            serde_json::from_str(&unsafe { text(paths)? }).map_err(|e| e.to_string())?;
-        let engine = unsafe { engine.as_ref() }.ok_or("No index loaded")?;
-        let state = engine
-            .0
-            .lock()
-            .map_err(|_| "Engine faulted; reopen index")?;
-        if state.generation != generation {
-            return Ok(json!({"status":"stale"}));
-        }
-        let ids: HashSet<_> = paths
-            .iter()
-            .filter_map(|p| state.cache.node_index_for_path(p))
-            .collect();
-        let indices: Vec<_> = state
-            .results
-            .iter()
-            .enumerate()
-            .filter_map(|(i, id)| ids.contains(id).then_some(i))
-            .collect();
-        Ok(json!({"status":"ok", "indices":indices}))
-    })
-}
-
 /// Small selections also keep their paths, so their files stay selected when a
 /// folder re-scan replaces the nodes. Larger selections keep only identities.
 const PATH_FALLBACK_LIMIT: usize = 4096;
@@ -957,7 +953,10 @@ const PATH_FALLBACK_LIMIT: usize = 4096;
 /// exists unchanged, otherwise whatever node is at its remembered path.
 fn resolve_selected(state: &State, entry: usize) -> Option<NodeIdentity> {
     let identity = state.selection[entry];
-    if state.selection_instance == state.cache.instance() && state.cache.is_current(identity) {
+    if state.selection_instance == state.cache.instance()
+        && state.cache.is_current(identity)
+        && state.cache.is_in_scope(identity.index())
+    {
         return Some(identity);
     }
     let path = state.selection_paths.get(entry)?;
@@ -1033,6 +1032,9 @@ pub unsafe extern "C" fn cn_select(
             state.selection_positions.reserve(positions.len());
             for i in positions {
                 let id = state.results[i];
+                if !state.cache.is_in_scope(id) {
+                    continue;
+                }
                 let Some(identity) = state.cache.node_identity(id) else {
                     continue;
                 };
@@ -1093,6 +1095,7 @@ pub unsafe extern "C" fn cn_selected(engine: *mut Engine, generation: u64, paths
             let mut positions = Vec::with_capacity(alive.len());
             for (i, id) in state.results.iter().enumerate() {
                 if is_selected(id)
+                    && state.cache.is_in_scope(*id)
                     && let Some(identity) = state.cache.node_identity(*id)
                 {
                     selection.push(identity);
@@ -1167,11 +1170,13 @@ const SELECTION_MOVED: &str =
     "One or more selected files moved or disappeared. Select the remaining files again.";
 
 /// Paths of the selected items that no selected folder holds, for moving to the
-/// Trash, which moves a folder with everything in it.
+/// Trash, which moves a folder with everything in it. When `limit > 0` and more
+/// than `limit` top-level items are selected, returns only `selection_count` so
+/// callers can ask for confirmation before materializing all paths.
 /// # Safety
 /// Engine must be live and calls serialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cn_selection_top_paths(engine: *mut Engine) -> Buffer {
+pub unsafe extern "C" fn cn_selection_top_paths(engine: *mut Engine, limit: usize) -> Buffer {
     guarded(|| {
         let engine = unsafe { engine.as_ref() }.ok_or("No index loaded")?;
         let state = engine
@@ -1183,7 +1188,7 @@ pub unsafe extern "C" fn cn_selection_top_paths(engine: *mut Engine) -> Buffer {
             .collect::<Option<Vec<_>>>()
             .ok_or(SELECTION_MOVED)?;
         let set: HashSet<SlabIndex> = selected.iter().copied().collect();
-        let paths = selected
+        let top: Vec<SlabIndex> = selected
             .into_iter()
             .filter(|&index| {
                 let mut node = index;
@@ -1195,10 +1200,16 @@ pub unsafe extern "C" fn cn_selection_top_paths(engine: *mut Engine) -> Buffer {
                 }
                 true
             })
+            .collect();
+        if limit > 0 && top.len() > limit {
+            return Ok(json!({"status":"ok", "selection_count":top.len()}));
+        }
+        let paths = top
+            .into_iter()
             .map(|index| state.cache.node_path(index))
             .collect::<Option<Vec<_>>>()
             .ok_or(SELECTION_MOVED)?;
-        Ok(json!({"status":"ok", "paths":paths}))
+        Ok(json!({"status":"ok", "paths":paths, "selection_count":paths.len()}))
     })
 }
 
@@ -1216,9 +1227,9 @@ pub unsafe extern "C" fn cn_transfer_selection(from: *mut Engine, to: *mut Engin
             // A panic while the old engine was locked, such as in a search during the
             // rescan, may have left its index inconsistent. The rescan replaces it, so
             // keep the rescan and select nothing rather than discarding it.
-            let paths: Vec<PathBuf> = match old.0.lock() {
+            let (paths, checkpoint, own_folders) = match old.0.lock() {
                 Ok(mut old) => {
-                    let paths = (0..old.selection.len())
+                    let paths: Vec<PathBuf> = (0..old.selection.len())
                         .filter_map(|entry| {
                             resolve_selected(&old, entry)
                                 .and_then(|identity| old.cache.node_path(identity.index()))
@@ -1228,10 +1239,18 @@ pub unsafe extern "C" fn cn_transfer_selection(from: *mut Engine, to: *mut Engin
                     old.selection_paths.clear();
                     old.selection_positions.clear();
                     old.selection_generation = None;
-                    paths
+                    (paths, old.checkpoint.clone(), old.own_folders.clone())
                 }
-                Err(_) => Vec::new(),
+                Err(_) => (Vec::new(), None, Vec::new()),
             };
+            // Carry native checkpoint configuration into the replacement handle
+            // atomically so quitting before `cn_watch` runs still saves the rescan.
+            if new.checkpoint.is_none()
+                && let Some(checkpoint) = checkpoint
+            {
+                new.checkpoint = Some(checkpoint);
+                new.own_folders = own_folders;
+            }
             new.selection.clear();
             new.selection_paths.clear();
             // Only files found in the new index stay selected.

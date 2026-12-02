@@ -9,7 +9,7 @@ use std::{fmt, num::NonZeroU32};
 use thin_vec::ThinVec;
 
 #[derive(Debug, Clone, Copy)]
-pub struct NameAndParent {
+pub(crate) struct NameAndParent {
     ptr: *const u8,
     // Length of the filename should not be larger than 256 chars(macOS, Linux,
     // Window, BSD) should be enough.
@@ -50,14 +50,14 @@ impl<'de> serde::de::Deserialize<'de> for NameAndParent {
             where
                 A: SeqAccess<'de>,
             {
-                let name = seq
+                let (ptr, len) = seq
                     .next_element_seed(DecodeName)?
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
                 let parent: OptionSlabIndex = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(1, &self))?;
 
-                Ok(NameAndParent::new(name, parent))
+                NameAndParent::from_raw(ptr, len, parent).map_err(de::Error::custom)
             }
         }
 
@@ -65,31 +65,29 @@ impl<'de> serde::de::Deserialize<'de> for NameAndParent {
     }
 }
 
-impl std::ops::Deref for NameAndParent {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
-    }
-}
-
 impl NameAndParent {
-    pub fn new(s: &'static str, parent: OptionSlabIndex) -> Self {
-        Self {
-            ptr: s.as_ptr(),
-            len: s
-                .len()
-                .try_into()
-                .expect("get filename larger than 256 bytes"),
-            parent,
-        }
+    pub(crate) fn new(s: &'static str, parent: OptionSlabIndex) -> Self {
+        Self::from_raw(s.as_ptr(), s.len(), parent).expect("filename length exceeds u32")
     }
 
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) fn from_raw(
+        ptr: *const u8,
+        len: usize,
+        parent: OptionSlabIndex,
+    ) -> Result<Self, &'static str> {
+        let len = len.try_into().map_err(|_| "filename length exceeds u32")?;
+        Ok(Self { ptr, len, parent })
+    }
+
+    pub(crate) fn raw_name(&self) -> (*const u8, usize) {
+        (self.ptr, self.len as usize)
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
         unsafe { std::str::from_raw_parts(self.ptr, self.len as usize) }
     }
 
-    pub fn parent(&self) -> Option<SlabIndex> {
+    pub(crate) fn parent(&self) -> Option<SlabIndex> {
         self.parent.to_option()
     }
 }
@@ -102,7 +100,11 @@ pub struct SlabNode {
 }
 
 impl SlabNode {
-    pub fn name(&self) -> &'static str {
+    pub(crate) fn raw_name(&self) -> (*const u8, usize) {
+        self.name_and_parent.raw_name()
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
         self.name_and_parent.as_str()
     }
 
@@ -124,7 +126,7 @@ impl SlabNode {
         }
     }
 
-    pub fn new(
+    pub(crate) fn new(
         parent: Option<SlabIndex>,
         name: &'static str,
         metadata: SlabNodeMetadataCompact,

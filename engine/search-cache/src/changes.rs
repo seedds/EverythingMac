@@ -36,6 +36,8 @@ impl PendingChanges {
 enum Step {
     /// Changes to some of the items in a folder, found by its path.
     Folder { path: PathBuf, changes: Vec<Change> },
+    /// In-place attribute updates read off-lock for indexed items.
+    Attributes(Vec<(NodeIdentity, SlabNodeMetadataCompact)>),
     /// Brings the children of an indexed item in line with a walk of it.
     Merge {
         item: NodeIdentity,
@@ -101,12 +103,21 @@ impl ScannedEvents {
             });
             folders[position].1.push(Change { update, respelled });
         }
+        let mut steps: Vec<Step> = folders
+            .into_iter()
+            .rev()
+            .map(|(path, changes)| Step::Folder { path, changes })
+            .collect();
+        if !self.attributes.is_empty() {
+            let mut remaining = self.attributes;
+            while !remaining.is_empty() {
+                let take = remaining.len().saturating_sub(STEP_ITEMS);
+                let chunk = remaining.split_off(take);
+                steps.push(Step::Attributes(chunk));
+            }
+        }
         PendingChanges {
-            steps: folders
-                .into_iter()
-                .rev()
-                .map(|(path, changes)| Step::Folder { path, changes })
-                .collect(),
+            steps,
             max_event_id: self.max_event_id,
         }
     }
@@ -164,6 +175,21 @@ impl SearchCache {
                     path,
                     changes: list,
                 } => self.apply_folder(path, list, &mut changes.steps),
+                Step::Attributes(items) => {
+                    for (identity, metadata) in items {
+                        if let Some(index) = self.current(identity) {
+                            let node = &mut self.file_nodes[index];
+                            if node.file_type_hint() == metadata.file_type_hint()
+                                && node.metadata != metadata
+                            {
+                                node.metadata = metadata;
+                                self.sort_indexes.metadata_changed(index, false);
+                                self.metadata_changed = true;
+                            }
+                        }
+                    }
+                    false
+                }
                 Step::Merge { item, children } => self.current(item).is_some_and(|index| {
                     let children = by_name(children).into_iter().map(Update::Walked);
                     self.update_children(index, children, true, &HashSet::new(), &mut changes.steps)
@@ -368,8 +394,13 @@ impl SearchCache {
         let metadata = walked_metadata(metadata, is_dir);
         let indexed = &mut self.file_nodes[index];
         let type_changed = indexed.file_type_hint() != metadata.file_type_hint();
-        // Items indexed without metadata have no known type to change.
-        let replaced = type_changed && indexed.metadata.is_some() && metadata.is_some();
+        let dir_changed = (indexed.file_type_hint() == fswalk::NodeFileType::Dir)
+            != (metadata.file_type_hint() == fswalk::NodeFileType::Dir);
+        // Directory classification changes affect `file:`/`folder:`/`ext:` even
+        // when the old item had only a names-only type hint, whereas a names-only
+        // symlink discovering its symlink type keeps the same non-directory class.
+        let replaced =
+            dir_changed || (type_changed && indexed.metadata.is_some() && metadata.is_some());
         if indexed.metadata != metadata {
             indexed.metadata = metadata;
             self.sort_indexes.metadata_changed(index, type_changed);

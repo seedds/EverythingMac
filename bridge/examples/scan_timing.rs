@@ -6,43 +6,14 @@
 //! (Before 0.1.74 names were kept for the whole process, so closing an index did not
 //! free them, and only the first scan in a process grew the heap by them.)
 //! Usage: scan_timing [ROOT] [REPEATS] [PATTERN...]
-// Links the bridge, whose C functions are declared below.
-use everything_mac_native_prototype as _;
-use serde_json::{Value, json};
-use std::{
-    ffi::{CString, c_char},
-    time::Instant,
+mod common;
+
+use common::reply;
+use everything_mac_native_prototype::{
+    cn_engine_close, cn_request_free, cn_scan, cn_scan_request_new,
 };
-
-#[repr(C)]
-struct Buffer {
-    data: *mut u8,
-    len: usize,
-}
-enum Engine {}
-enum Request {}
-unsafe extern "C" {
-    fn cn_scan_request_new() -> *mut Request;
-    fn cn_request_free(request: *mut Request);
-    fn cn_scan(
-        root: *const c_char,
-        ignores: *const c_char,
-        includes: *const c_char,
-        patterns: *const c_char,
-        request: *const Request,
-        out: *mut *mut Engine,
-    ) -> Buffer;
-    fn cn_engine_close(engine: *mut Engine);
-    fn cn_buffer_free(buffer: Buffer);
-}
-
-fn reply(buffer: Buffer) -> Value {
-    let value =
-        serde_json::from_slice(unsafe { std::slice::from_raw_parts(buffer.data, buffer.len) })
-            .unwrap();
-    unsafe { cn_buffer_free(buffer) };
-    value
-}
+use serde_json::json;
+use std::{ffi::CString, time::Instant};
 
 /// User and system CPU seconds, and the peak physical footprint in MiB, so far.
 /// The footprint is what Activity Monitor shows as memory; unlike the resident
@@ -80,7 +51,7 @@ fn main() {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
     for run in 0..=repeats {
-        let request = unsafe { cn_scan_request_new() };
+        let request = cn_scan_request_new();
         let mut engine = std::ptr::null_mut();
         let before = usage();
         let heap_before = heap_in_use();
