@@ -840,6 +840,15 @@ the bulk-action resolver. Failed settings writes preserved the saved values and
 active shortcut. Search timing now includes the requested sort, with a separate
 matching-only measurement for benchmarks.
 
+## Restoring selection during live refreshes — 0.1.91
+
+The results scan now ends once all surviving selected files have been found.
+On an M4 Pro with 3.60 million results, this saved 1.94 ms of CPU per refresh
+with nothing selected and 2.81 ms with the fourth row selected. The last file
+stayed selected as deletions moved its row. Across 192 measured refreshes, the
+whole-app CPU differences were within run-to-run variation.
+[Selection measurements](PERFORMANCE.md#selection-during-live-refreshes)
+
 ## Validation boundaries
 
 The deployment target is macOS 14; actual macOS 14 and Intel execution remain
