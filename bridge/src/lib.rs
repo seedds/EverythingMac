@@ -1579,6 +1579,42 @@ mod tests {
     }
 
     #[test]
+    fn selection_remap_keeps_sparse_matches_in_new_result_order() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ["a", "b", "c", "d", "e"].map(|name| tmp.path().join(name));
+        for path in &paths {
+            fs::write(path, []).unwrap();
+        }
+        let cache = SearchCache::walk_fs(tmp.path());
+        let ids = paths
+            .each_ref()
+            .map(|path| cache.node_index_for_path(path).unwrap());
+        let mut state = State::new(cache, tmp.path().to_owned());
+        state.generation = 1;
+        state.results = ids.to_vec();
+        let mut engine = Engine(Arc::new(Mutex::new(state)));
+        unsafe {
+            let selected = reply(live::cn_select(
+                &mut engine,
+                1,
+                c"[[0,1],[2,3],[4,5]]".as_ptr(),
+                c"null".as_ptr(),
+            ));
+            assert_eq!(selected["selection_count"], 3);
+            // The new query hides a, and moves e and c past unselected rows.
+            {
+                let mut state = engine.0.lock().unwrap();
+                state.results = vec![ids[1], ids[4], ids[3], ids[2]];
+                state.generation = 2;
+            }
+            let restored = reply(live::cn_selected(&mut engine, 2, true));
+            assert_eq!(restored["ranges"], json!([[1, 2], [3, 4]]));
+            assert_eq!(restored["paths"], json!([paths[4], paths[2]]));
+        }
+    }
+
+    #[test]
     fn selection_remap_tracks_ids_but_rejects_reused_nodes() {
         use everything_mac_sdk::{EventFlag, FsEvent};
         let _lock = TEST_LOCK.lock().unwrap();

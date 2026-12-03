@@ -1090,14 +1090,20 @@ pub unsafe extern "C" fn cn_selected(engine: *mut Engine, generation: u64, paths
             };
             let mut selection = Vec::with_capacity(alive.len());
             let mut positions = Vec::with_capacity(alive.len());
-            for (i, id) in state.results.iter().enumerate() {
-                if is_selected(id)
-                    && state.cache.is_in_scope(*id)
-                    && let Some(identity) = state.cache.node_identity(*id)
-                {
-                    selection.push(identity);
-                    positions.push(i);
+            let matches = state.results.iter().enumerate().filter_map(|(row, id)| {
+                if is_selected(id) && state.cache.is_in_scope(*id) {
+                    state
+                        .cache
+                        .node_identity(*id)
+                        .map(|identity| (row, identity))
+                } else {
+                    None
                 }
+            });
+            // Each result ID occurs once. Stop as soon as every live selection is found.
+            for (row, identity) in matches.take(alive.len()) {
+                selection.push(identity);
+                positions.push(row);
             }
             let selection_paths = if positions.len() <= PATH_FALLBACK_LIMIT {
                 positions

@@ -16,6 +16,7 @@ An empty query can be faster than a filtered query because it avoids substring m
 
 | Study | What it establishes |
 | --- | --- |
+| [Selection during live refreshes](#selection-during-live-refreshes) | With 3.60 million results, restoring an empty selection fell from 1.99 to 0.04 ms of CPU and restoring the fourth row fell from 2.89 to 0.08 ms. Whole-app CPU varied more than the measured savings. |
 | [Sort order after deletions](#sort-order-after-deletions) | With 3.60 million results sorted by Modified, deleting four offscreen files near the middle reduced engine CPU per refresh from 4.27 to 1.44 ms and whole-app CPU through the first draw from 27.47 to 22.75 ms. |
 | [Small filtered sorts](#small-filtered-sorts) | With 3,235 PDFs in a 3.60-million-entry index already sorted by Modified, the first Size sort fell from 76.19 ms to 2.11 ms. Reversing direction took 2.15 ms before and 2.13 ms after. |
 | [Ten-minute index saves](#ten-minute-index-saves) | On 3.60 million entries, peak CPU over one second fell from 160.6% to 56.2% and the median save took 249 ms instead of 294 ms. |
@@ -44,6 +45,43 @@ Version 0.1.42 removed the sorting cap. References to a 20,000-result cap below
 apply only to the historical versions. The 0.1.40 and 0.1.41 sorting studies use
 the same snapshot; the 0.1.39 study uses a different one. Do not calculate precise
 cross-snapshot speedup ratios. No Windows Everything baseline was measured.
+
+## Selection during live refreshes
+
+EverythingMac 0.1.90 checked every result when restoring the selection after a
+live refresh. The fix stops once it finds all surviving selected files. An
+empty selection visits no rows, selecting the fourth row visits four, and
+selecting the last row still requires the full scan.
+
+Mean CPU milliseconds per live refresh on a 14-core Apple M4 Pro running
+macOS 27.2.1. Both release builds opened the same 3,595,977-result index with
+an empty search sorted by Modified, newest first. Each time one offscreen
+file near the middle of the list was deleted, the filesystem watcher
+triggered a refresh. The window showed the top of the list for the first two
+cases and the bottom for the last.
+
+| Selection | Whole app, 0.1.90 | Whole app, fixed | Whole-app CPU saved (approx. 95% interval) | Selection restoration, 0.1.90 | Selection restoration, fixed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nothing selected | 35.12 | 32.97 | 2.15 (−2.87 to 7.17) | 1.99 | 0.04 |
+| Fourth row selected | 34.77 | 32.95 | 1.82 (−3.63 to 7.27) | 2.89 | 0.08 |
+| Last row selected | 56.20 | 53.30 | 2.89 (−2.52 to 8.31) | 2.22 | 2.31 |
+
+Whole-app CPU counts all app threads from just after deletion until 120 ms
+after the first AppKit draw, including event processing, search and deferred
+drawing. Selection restoration counts CPU on the engine thread through
+decoding the restored selection. Each refresh verified the result count, the
+visible file names, and the selected file's identity and row. The last file
+stayed selected and visible as its row moved up by one.
+
+Four pairs of fresh processes alternated which build ran first and varied
+the case order. After one warm-up per case in each process, 32 refreshes per
+case per build qualified, 192 in total. Eight pairs were planned. Repeated
+window-visibility and setup failures interrupted the fifth pair, so its
+partial trials and unmatched baseline are excluded. Each approximate 95%
+interval uses the four paired differences in mean CPU. All four pairs used
+less CPU to restore an empty or fourth-row selection. The interval for CPU
+saved restoring the last row was −0.43 to 0.25 ms. All three whole-app
+intervals also include zero.
 
 ## Sort order after deletions
 
