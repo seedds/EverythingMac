@@ -112,6 +112,7 @@ extension Model {
         if self.indexStatus != status { self.indexStatus = status }
         let rescanNeeded = reply.needs_rescan == true
         if self.rescanNeeded != rescanNeeded { self.rescanNeeded = rescanNeeded }
+        if reply.changed == true { self.invalidateDisplayedResults() }
         if rescanNeeded {
           // The change that needs a rescan also invalidated the displayed results.
           // Polls stop during the rescan, so search the current index again now;
@@ -213,6 +214,7 @@ extension Model {
         self.poll()
         return
       }
+      self.invalidateDisplayedResults()
       if reply.needs_rescan == true {
         self.rescanAutomatically()
         return
@@ -311,6 +313,7 @@ extension Model {
         self.error = nil
         // Replies about the replaced index no longer apply.
         self.indexEpoch &+= 1
+        self.invalidateDisplayedResults()
         self.walking = false
         self.root = reply.root ?? scanRoot
         self.loadedIgnores = reply.ignores ?? ignores

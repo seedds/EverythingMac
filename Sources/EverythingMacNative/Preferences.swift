@@ -192,13 +192,11 @@ import UniformTypeIdentifiers
     terminal = ""
     debounce = 100
   }
-  static func expand(_ value: String) -> String {
-    NSString(string: value.trimmingCharacters(in: .whitespacesAndNewlines)).expandingTildeInPath
-  }
   // Pure lexical normalization. Filesystem/symlink resolution belongs to the
   // cancellable Rust scan worker, never the UI thread.
   static func normalized(_ value: String) -> String {
-    let path = expand(value)
+    // Allow indentation before the path. Trailing whitespace can be part of its name.
+    let path = NSString(string: String(value.drop(while: \.isWhitespace))).expandingTildeInPath
     guard path.hasPrefix("/") else { return path }
     var parts: [Substring] = []
     for part in path.split(separator: "/") {
@@ -218,7 +216,7 @@ import UniformTypeIdentifiers
     if let shortcut = shortcut, !shortcut.isValid {
       throw messageError("Use Command, Control, or Option with a non-modifier key.")
     }
-    guard Self.expand(root).hasPrefix("/")
+    guard Self.normalized(root).hasPrefix("/")
     else { throw messageError("Choose an existing absolute monitor root.") }
     guard (Self.paths(ignores) + Self.paths(includes)).allSatisfy({ $0.hasPrefix("/") }) else {
       throw messageError("Include and ignore paths must be absolute.")
@@ -323,7 +321,7 @@ struct PreferencesView: View {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
-    panel.directoryURL = URL(fileURLWithPath: Preferences.expand(draft.root))
+    panel.directoryURL = URL(fileURLWithPath: Preferences.normalized(draft.root))
     panel.prompt = "Choose"
     guard panel.runModal() == .OK, let url = panel.url else { return }
     draft.root = url.path

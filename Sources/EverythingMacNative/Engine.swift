@@ -359,6 +359,8 @@ struct Sample: Codable {
   @ObservationIgnored var displayedSensitive = false
   @ObservationIgnored var generation: UInt64 = 0
   @ObservationIgnored var displayedGeneration: UInt64 = 0
+  /// The table still shows rows from a generation the engine can no longer page.
+  @ObservationIgnored private var displayedResultsInvalidated = false
   @ObservationIgnored var inputAt = 0.0
   @ObservationIgnored var submittedAt = 0.0
   var backendMS = 0.0
@@ -417,16 +419,7 @@ struct Sample: Codable {
     loading = true
     searching = false
     walking = false
-    selectionEpoch &+= 1
-    selectionLoading = false
-    selectedPaths = []
-    selectionCount = 0
-    pendingDraw = nil
-    rows.removeAll()
-    pendingPageRevision.removeAll()
-    cancelMetadata()
-    total = 0
-    revision &+= 1
+    clearDisplayedResults()
     status = "Loading snapshot…"
     error = nil
     // Another index gets automatic rescans again.
@@ -567,12 +560,11 @@ struct Sample: Codable {
       switch result {
       case .success(let (reply, rows)):
         guard reply.status == "ok" else { self.searching = false; return }
+        self.invalidateDisplayedResults()
         if !background { self.recordSuccessfulSearch(submittedState, ticket: ticket) }
         self.finishSearch(reply, rows: rows, ticket: ticket, background: background)
       case .failure(let error):
-        self.searching = false
-        self.error = error.localizedDescription
-        self.status = "Search failed; previous results retained"
+        self.searchFailed(error.localizedDescription)
       }
     }
   }
@@ -596,34 +588,27 @@ struct Sample: Codable {
       case .success(let selection) where selection.status == "ok":
         self.publishSearch(reply, rows: rows, ticket: ticket, selection: selection)
       default:
-        self.searching = false
-        self.error = "Cannot restore selection; previous results retained."
+        self.searchFailed("Cannot restore selection.")
       }
     }
   }
 
   private func publishSearch(_ reply: Reply, rows: [Row], ticket: UInt64, selection: Reply?) {
     searching = false
-    selectionLoading = false
     backgroundResult = selection != nil
-    restoredSelection = nil
     if let selection = selection {
+      selectionLoading = false
       applyRestoredSelection(selection)
     } else {
-      selectedPaths = []
-      if selectionCount != 0 { selectionCount = 0 }
-      selectionEpoch &+= 1
-      // A new user search clears both the UI and the retained backend identities,
-      // so a later background refresh cannot resurrect the old selection.
-      engine.perform({ handle in
-        try "[]".withCString { empty in try decode(cn_select(handle, ticket, empty, empty)) }
-      }) { _ in }
+      clearResultSelection()
+      clearNativeSelection(generation: ticket)
     }
     highlights = reply.highlights ?? []
     displayedSensitive = sensitive
     backendMS = reply.search_and_sort_ms ?? 0
     total = reply.total ?? 0
     displayedGeneration = ticket
+    displayedResultsInvalidated = false
     cancelMetadata()
     metadataRevision &+= 1
     self.rows = Dictionary(uniqueKeysWithValues: rows.map { ($0.index, $0) })
@@ -639,6 +624,53 @@ struct Sample: Codable {
         self?.actions.preview.update($0)
       }
     }
+  }
+
+  func invalidateDisplayedResults() {
+    displayedResultsInvalidated = displayedGeneration != 0
+  }
+
+  private func searchFailed(_ message: String) {
+    searching = false
+    error = message
+    if displayedResultsInvalidated {
+      clearNativeSelection(generation: displayedGeneration)
+      clearDisplayedResults()
+      status = "Search failed. Previous results cleared."
+    } else {
+      status = displayedGeneration == 0 ? "Search failed" : "Search failed; previous results retained"
+    }
+  }
+
+  private func clearDisplayedResults() {
+    displayedGeneration = 0
+    displayedResultsInvalidated = false
+    backgroundResult = false
+    clearResultSelection()
+    pendingDraw = nil
+    rows.removeAll()
+    dirtyRows.removeAll()
+    pendingPageRevision.removeAll()
+    cancelMetadata()
+    visibleRowsStale = false
+    total = 0
+    revision &+= 1
+  }
+
+  private func clearResultSelection() {
+    restoredSelection = nil
+    selectionEpoch &+= 1
+    selectionLoading = false
+    selectedPaths = []
+    if selectionCount != 0 { selectionCount = 0 }
+    actions.preview.update([])
+  }
+
+  private func clearNativeSelection(generation: UInt64) {
+    // Empty fallback paths also clear the selection if the generation is stale.
+    engine.perform({ handle in
+      try "[]".withCString { empty in try decode(cn_select(handle, generation, empty, empty)) }
+    }) { _ in }
   }
 
   func ensure(_ index: Int) {

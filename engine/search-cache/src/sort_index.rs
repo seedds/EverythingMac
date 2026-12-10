@@ -47,6 +47,11 @@ impl Order {
         this.rank();
         this
     }
+
+    fn is_clean(&self) -> bool {
+        !self.rebuild && self.dirty.is_empty()
+    }
+
     fn rank(&mut self) {
         let size = self.ids.iter().map(|id| id.get() + 1).max().unwrap_or(0);
         self.ranks.resize(size, u32::MAX);
@@ -198,7 +203,7 @@ impl SearchCache {
     }
 
     /// Sort unique, live IDs returned by this cache's search. Small, sparse sets
-    /// can skip building a full order. Once built, its ranks serve later searches.
+    /// can skip building or repairing a full order. Clean ranks serve later searches.
     /// Cancellation leaves the engine's published results untouched.
     pub fn sort_results(
         &mut self,
@@ -212,10 +217,10 @@ impl SearchCache {
             return Some(());
         }
         let sparse = results.len().saturating_mul(32) < self.file_nodes.len();
-        if sparse
-            && results.len() <= MAX_DIRECT_SORT
-            && self.sort_indexes.orders[column as usize].is_none()
-        {
+        let clean_order = self.sort_indexes.orders[column as usize]
+            .as_ref()
+            .is_some_and(Order::is_clean);
+        if sparse && results.len() <= MAX_DIRECT_SORT && !clean_order {
             self.sort_matches(results, column);
         } else {
             self.ensure_sort_index(column);
@@ -256,8 +261,7 @@ impl SearchCache {
         }
         // Numeric columns break ties by the same name, type and path order.
         if let Some(names) = &self.sort_indexes.orders[SortColumn::Filename as usize]
-            && !names.rebuild
-            && names.dirty.is_empty()
+            && names.is_clean()
         {
             ids.sort_unstable_by_key(|id| (numeric(&nodes[*id], column), names.ranks[id.get()]));
             return;
@@ -422,8 +426,10 @@ mod tests {
     }
 
     fn is_clean(cache: &SearchCache, column: SortColumn) -> bool {
-        let order = cache.sort_indexes.orders[column as usize].as_ref().unwrap();
-        !order.rebuild && order.dirty.is_empty()
+        cache.sort_indexes.orders[column as usize]
+            .as_ref()
+            .unwrap()
+            .is_clean()
     }
 
     fn rebuilt_ids(cache: &mut SearchCache, column: SortColumn) -> Vec<SlabIndex> {
@@ -530,6 +536,8 @@ mod tests {
 
     #[test]
     fn small_filtered_sorts_match_full_orders_without_building_them() {
+        use everything_mac_sdk::{EventFlag, FsEvent};
+
         let temp = tempdir::TempDir::new("sort-small").unwrap();
         let root = temp.path();
         // Identical names and sizes, with a directory and two paths whose
@@ -563,17 +571,42 @@ mod tests {
             "sorting a few matches built a full order"
         );
 
-        for (column, descending, rows) in direct {
+        for &(column, descending, ref rows) in &direct {
             let mut all = cache
                 .search_empty_sorted(column, descending, token)
                 .unwrap();
             all.retain(|id| matches.contains(id));
-            assert_eq!(rows, all, "{column:?} descending={descending}");
+            assert_eq!(*rows, all, "{column:?} descending={descending}");
             let mut cached = matches.to_vec();
             cache
                 .sort_results(&mut cached, column, descending, token)
                 .unwrap();
             assert_eq!(cached, all);
+        }
+
+        let removed = root.join("filler-0");
+        fs::remove_file(&removed).unwrap();
+        assert!(
+            cache
+                .handle_fs_events(vec![FsEvent {
+                    path: removed,
+                    flag: EventFlag::ItemRemoved,
+                    id: 0,
+                }])
+                .unwrap()
+        );
+        for (column, descending, expected) in direct {
+            let mut rows = matches.to_vec();
+            cache
+                .sort_results(&mut rows, column, descending, token)
+                .unwrap();
+            assert_eq!(rows, expected, "{column:?} descending={descending}");
+            assert!(!is_clean(&cache, column), "sparse sort repaired {column:?}");
+        }
+        for column in COLUMNS {
+            let repaired = order_ids(&mut cache, column);
+            assert!(is_clean(&cache, column));
+            assert_eq!(repaired, rebuilt_ids(&mut cache, column));
         }
     }
 

@@ -36,6 +36,111 @@ final class FeatureCheck {
     try await waitFor { !model.searching }
   }
 
+  func checkLiteralScopeAndFailedRefreshes(in directory: URL) async throws {
+    let files = FileManager.default
+    let root = directory.appendingPathComponent("Build ", isDirectory: true)
+    let ignored = root.appendingPathComponent("ignored ", isDirectory: true)
+    let included = ignored.appendingPathComponent("keep ", isDirectory: true)
+    let rootMarker = root.appendingPathComponent("root.txt")
+    for path in [
+      "Build/wrong-root.txt", "Build /root.txt", "Build /ignored/ordinary.txt",
+      "Build /ignored /excluded.txt", "Build /ignored /keep/excluded-sibling.txt",
+      "Build /ignored /keep /included.txt",
+    ] {
+      let file = directory.appendingPathComponent(path)
+      try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data().write(to: file)
+    }
+    for index in 0..<130 {
+      try Data().write(to: root.appendingPathComponent("page-\(index).dat"))
+    }
+
+    let fixture = Model()
+    fixture.snapshotOnly = false
+    fixture.checkpointPath = directory.appendingPathComponent("fixture.db").path
+    defer {
+      fixture.snapshotOnly = true
+      fixture.close()
+    }
+    let draft = Preferences(isolated: true)
+    draft.root = root.path
+    draft.ignores = ignored.path
+    draft.includes = included.path
+    try fixture.savePreferences(draft)
+    try await waitFor { fixture.ready && !fixture.scanning && !fixture.searching }
+    try check(
+      fixture.root.hasSuffix("/Build ") && fixture.prefs.root == fixture.root
+        && !fixture.savedScopeNotApplied,
+      "Scope rebuild preserves the chosen root with trailing whitespace")
+    fixture.query = "ext:txt"
+    fixture.submit()
+    try await waitFor { !fixture.searching }
+    try check(
+      Set(fixture.rows.values.map { URL(fileURLWithPath: $0.path).lastPathComponent })
+        == Set(["root.txt", "ordinary.txt", "included.txt"]),
+      "Include and Ignore match exact paths with trailing whitespace")
+
+    fixture.query = "ext:dat"
+    fixture.submit()
+    try await waitFor { !fixture.searching }
+    fixture.query = "("
+    fixture.submit()
+    try await waitFor { !fixture.searching }
+    fixture.ensure(128)
+    try await waitFor { fixture.pendingPageRevision.isEmpty }
+    try check(
+      fixture.error != nil && fixture.total == 130 && fixture.rows[128] != nil,
+      "A plain syntax error retains pageable results")
+
+    let failedTicket = fixture.generation
+    let indexedCount = fixture.indexedCount
+    try files.removeItem(at: rootMarker)
+    try await waitFor {
+      fixture.indexedCount == indexedCount - 1 && fixture.generation > failedTicket
+        && !fixture.searching
+    }
+    try check(
+      fixture.error != nil && fixture.total == 0 && fixture.rows.isEmpty,
+      "A failed refresh after a watched deletion discards the unusable pages")
+
+    fixture.timer?.invalidate()
+    try await waitFor { !fixture.polling }
+    fixture.query = "ext:dat"
+    fixture.submit()
+    try await waitFor { !fixture.searching }
+    try check(fixture.error == nil && fixture.total == 130, "A corrected query restores results")
+    fixture.selectionChanged(IndexSet(integer: 0))
+    try await waitFor { !fixture.selectionLoading }
+    guard let selected = fixture.selectedPaths.first else {
+      throw messageError("Could not select the fixture for immediate removal")
+    }
+    fixture.query = "("
+    fixture.submit()
+    try await waitFor { !fixture.searching }
+    let beforeRemoval = fixture.generation
+    try files.removeItem(atPath: selected)
+    fixture.applyRemovals([selected])
+    try await waitFor { fixture.generation > beforeRemoval && !fixture.searching }
+    try check(
+      fixture.error != nil && fixture.total == 0 && fixture.rows.isEmpty && fixture.selectionCount == 0,
+      "A failed refresh after an immediate removal clears rows and selection")
+  }
+
+  func checkQuickLookClearsAfterSearch() async throws {
+    model.selectionChanged(IndexSet(integer: 0))
+    try await waitFor { !model.selectionLoading && model.selectionCount == 1 }
+    let preview = model.actions.preview
+    defer { preview.hide() }
+    model.actions.perform("preview")
+    try await waitFor { preview.isVisible }
+    try check(preview.urls.count == 1, "Quick Look shows the selected result before a new search")
+    window.makeKeyAndOrderFront(nil)
+    try await search("no-such-preview-fixture")
+    try check(
+      model.selectionCount == 0 && (!preview.isVisible || preview.urls.isEmpty),
+      "A new search clears the previous Quick Look item")
+  }
+
   func checkGeneralPreferences(in directory: URL) throws {
     let appearance = NSApp.appearance
     defer { NSApp.appearance = appearance }
@@ -427,6 +532,7 @@ final class FeatureCheck {
         && (try? Data(contentsOf: unreadableURL)) == broken,
       "Unreadable preferences that cannot be moved are never overwritten")
     try checkGeneralPreferences(in: temp.appendingPathComponent("general"))
+    try await checkLiteralScopeAndFailedRefreshes(in: temp.appendingPathComponent("literal-scope"))
     let actual = ActivationShortcutManager()
     try actual.apply(
       ActivationShortcut(key: UInt32(kVK_F19), modifiers: UInt32(controlKey | optionKey | cmdKey)))
@@ -502,6 +608,7 @@ final class FeatureCheck {
     try await search("report")
     try check(model.error == nil, "A new search clears an earlier action's message")
     try checkRenameSelection(model.root + "/report.txt")
+    try await checkQuickLookClearsAfterSearch()
     try await checkInputMethodComposition()
     try await checkColumnResizing()
     try model.library.save(name: "Report preset", state: state)

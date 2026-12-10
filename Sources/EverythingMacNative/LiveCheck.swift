@@ -1,6 +1,5 @@
 import AppKit
 import CNative
-import Quartz
 
 // Real native window + Rust + FSEvents integration. Owns only disposable files.
 final class LiveCheck {
@@ -511,17 +510,18 @@ final class LiveCheck {
         }
         try FileManager.default.moveItem(at: recovered, to: trash)
         checks.append("Native Trash moves fixture and supports recovery")
-        step = 13
+        step = 12
         since = ProcessInfo.processInfo.systemUptime
-        model.actions.preview.show([trash.path])
+        model.selectionChanged(IndexSet(integer: 0))
+      case 12:
+        guard !model.selectionLoading, model.selectionCount == 1 else { return }
+        step = 13
+        model.actions.perform("preview")
       case 13:
-        guard QLPreviewPanel.shared()?.isVisible == true,
-          model.actions.preview.numberOfPreviewItems(in: QLPreviewPanel.shared()) == 1
-        else {
-          finish("Quick Look did not show selected file")
-          return
-        }
-        QLPreviewPanel.shared()?.orderOut(nil)
+        let preview = model.actions.preview
+        guard preview.isVisible, let selected = model.selectedPaths.first,
+          preview.urls.map(\.path) == [selected] else { return }
+        preview.hide()
         next("Quick Look shows a real selected file")
         let resources = Bundle.main.resourceURL!
         guard Bundle.main.localizations == ["en"],
